@@ -17,11 +17,13 @@ notes = f"""## 更新內容
 
 ## 下載與安裝
 
-1. 下載下方的 **FanControl.zip** 並解壓縮（或只下載 **FanControl.exe**）。
-2. 下載 [InpOut32/64](https://www.highrez.co.uk/downloads/inpout32/)，把 `x64` 資料夾裡的 `inpoutx64.dll` 放到 `FanControl.exe` 同一個資料夾。
-3. 執行 `FanControl.exe`，同意系統管理員權限要求。
+1. 下載下方的 **FanControl.exe**（單一檔案即可使用），或 **FanControl.zip**（含說明文件與獨立的 `inpoutx64.dll`）。
+2. 執行 `FanControl.exe`，同意系統管理員權限要求。
 
-風扇控制只支援 **Lenovo ThinkPad**；其他機種會自動改為只監控。沒有 `inpoutx64.dll` 時也只能監控。
+已內含 [InpOut32/64](https://www.highrez.co.uk/downloads/inpout32/)（Highrez 官方版本，建置時驗證 SHA-256），不需要另外下載。
+風扇控制只支援 **Lenovo ThinkPad**；其他機種會自動改為只監控。
+
+> 若 Windows 11 的「記憶體完整性」擋下 InpOut 驅動，程式會改為只監控，詳見 README。
 
 > PyInstaller 打包的 exe 偶爾會被 Windows Defender / SmartScreen 誤判，出現「Windows 已保護您的電腦」時，按「其他資訊 → 仍要執行」。
 """

@@ -43,7 +43,7 @@ from tkinter import font as tkfont
 from tkinter import messagebox
 
 APP_NAME = "FanControl"
-VERSION = "1.2.1"   # 發佈新版請用 release.py 更新
+VERSION = "1.3.0"   # 發佈新版請用 release.py 更新
 IS_WIN = sys.platform == "win32"
 IS_64 = ctypes.sizeof(ctypes.c_void_p) == 8
 
@@ -2006,8 +2006,9 @@ def main():
             hw = MonitorOnlyHardware(f"風扇控制停用：{reason}")
             warn = warn or ("無法存取 ThinkPad EC，風扇控制已停用，只提供監控。\n\n"
                             f"原因：\n{e}\n\n"
-                            "請把 inpoutx64.dll 放在程式同一個資料夾，"
-                            "並以系統管理員身分執行（詳見 README）。")
+                            "請確認以系統管理員身分執行。若 Windows 的「記憶體完整性」"
+                            "擋下了 InpOut 驅動，請參閱 README。\n"
+                            "（從原始碼執行時，需把 inpoutx64.dll 放在程式同一個資料夾。）")
         cpu = CpuUsage()
         try:
             battery = WinBatteryReader()

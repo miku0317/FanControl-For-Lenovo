@@ -11,7 +11,7 @@ Lenovo ThinkPad 的風扇控制與系統監控程式（Windows 10 / 11，圖形�
 - [只下載 FanControl.exe](https://github.com/miku0317/fancontrol-for-lenovo/releases/latest/download/FanControl.exe)
 - [所有版本與更新說明](https://github.com/miku0317/fancontrol-for-lenovo/releases)
 
-下載後還需要 [inpoutx64.dll](https://www.highrez.co.uk/downloads/inpout32/)（放在 exe 同一個資料夾）才能控制風扇，詳見下方「安裝」。
+`FanControl.exe` 已內含 [InpOut32/64](https://www.highrez.co.uk/downloads/inpout32/) 驅動（`inpoutx64.dll`），**下載單一 exe 就能直接使用**，不需要另外下載任何東西。
 
 ![FanControl 介面](screenshot.png)
 
@@ -63,18 +63,20 @@ Lenovo ThinkPad 的風扇控制與系統監控程式（Windows 10 / 11，圖形�
 
 ## 安裝
 
+**一般使用者**：從上方「快速下載」取得 `FanControl.exe`，雙擊執行並同意系統管理員權限即可。
+
+**從原始碼執行**：
+
 1. 安裝 [Python 3.8 以上版本](https://www.python.org/downloads/windows/)（64 位元），安裝時勾選 *Add python.exe to PATH*。Tkinter 已內建，**不需要安裝其他套件**。
-2. 下載 **InpOut32/64**（Highrez 的 *InpOutBinaries*），把壓縮檔裡 `x64` 資料夾中的 **`inpoutx64.dll`** 複製到 `fancontrol.py` 同一個資料夾。
+2. 下載 [**InpOut32/64**](https://www.highrez.co.uk/downloads/inpout32/)（Highrez 的 *InpOutBinaries*），把壓縮檔裡 `x64` 資料夾中的 **`inpoutx64.dll`** 複製到 `fancontrol.py` 同一個資料夾。
    - 也可以改用 `WinRing0x64.dll` 加 `WinRing0x64.sys`（程式會自動偵測）。
 3. 雙擊 `run.bat`（或 `python fancontrol.py`），同意 UAC 的系統管理員權限要求。
 
 > 如果沒有放 DLL，或沒有系統管理員權限，程式仍會啟動，但只有**監控**功能（CPU 溫度改由 ACPI 熱區讀取），風扇控制會停用。
 
-> 不想安裝 Python？直接從上方「快速下載」取得已打包好的 `FanControl.exe`。
-
 ### 打包成 exe（選用）
 
-執行 `build_exe.bat`，會產生 `dist\FanControl.exe`（雙擊時自動要求管理員權限）。請把 `inpoutx64.dll` 放在 exe 同一個資料夾。
+執行 `build_exe.bat`，會產生 `dist\FanControl.exe`（雙擊時自動要求管理員權限）。如果資料夾裡有 `inpoutx64.dll`，會自動內嵌進 exe。
 
 ## ⚠ 驅動程式被 Windows 封鎖時
 
@@ -146,5 +148,8 @@ run.bat           啟動
 build_exe.bat     打包成 exe
 release.py        發佈新版本（版本號、CHANGELOG、git 標籤、推送）
 CHANGELOG.md      更新紀錄
-inpoutx64.dll     （需自行下載）
 ```
+
+## 第三方元件
+
+- **InpOut32/64**（`inpoutx64.dll`）：由 Highrez（Phil Gibbons）維護，原作者 Logix4u，以免費軟體形式提供。版權屬原作者所有。發佈版的 exe／zip 內含的是建置時從 [Highrez 官方網站](https://www.highrez.co.uk/downloads/inpout32/) 下載的原始檔案，並以 SHA-256（記錄於 `.github/inpoutx64.sha256`）驗證未被竄改。本專案的原始碼不包含這個 DLL。

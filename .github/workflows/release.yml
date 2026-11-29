@@ -1,5 +1,6 @@
 # 版本號（fancontrol.py 的 VERSION）變更後推送到 main，就會自動：
-#   1. 在 Windows 上用 PyInstaller 打包 FanControl.exe
+#   1. 從 Highrez 官方下載 InpOut（驗證 SHA-256），在 Windows 上用 PyInstaller
+#      打包 FanControl.exe（內嵌 inpoutx64.dll）
 #   2. 建立 GitHub Release（標籤 vX.Y.Z，說明取自 CHANGELOG.md）
 #   3. 上傳 FanControl.exe 與 FanControl.zip
 # 檔名固定，因此 README 的「下載最新版」連結永遠指向最新版本。
@@ -48,11 +49,25 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: 下載並驗證 InpOut（Highrez 官方）
+        id: inpout
+        if: steps.ver.outputs.exists == 'false'
+        run: python .github/scripts/fetch_inpout.py
+
+      - name: 檢查 InpOut 數位簽章
+        if: steps.ver.outputs.exists == 'false'
+        shell: pwsh
+        run: |
+          $sig = Get-AuthenticodeSignature .\inpoutx64.dll
+          $subject = if ($sig.SignerCertificate) { $sig.SignerCertificate.Subject } else { "(none)" }
+          Write-Output "::notice title=InpOut signature::status=$($sig.Status) signer=$subject"
+
       - name: 打包 exe
         if: steps.ver.outputs.exists == 'false'
         run: |
           python -m pip install --upgrade pip pyinstaller
-          python -m PyInstaller --noconfirm --onefile --windowed --uac-admin --name FanControl fancontrol.py
+          python -m PyInstaller --noconfirm --onefile --windowed --uac-admin --name FanControl \
+            --add-binary "inpoutx64.dll;." fancontrol.py
 
       - name: 製作 zip 與發佈說明
         if: steps.ver.outputs.exists == 'false'
@@ -60,13 +75,14 @@ jobs:
           VERSION: ${{ steps.ver.outputs.version }}
         run: |
           mkdir -p FanControl
-          cp dist/FanControl.exe README.md CHANGELOG.md FanControl/
+          cp dist/FanControl.exe inpoutx64.dll README.md CHANGELOG.md FanControl/
+          if [ -f InpOut-ReadMe.txt ]; then cp InpOut-ReadMe.txt FanControl/; fi
           cp dist/FanControl.exe ./FanControl.exe
           python -m zipfile -c FanControl.zip FanControl/
           python .github/scripts/release_notes.py "$VERSION" notes.md
 
       - name: 建立 GitHub Release
-        if: steps.ver.outputs.exists == 'false'
+        if: steps.ver.outputs.exists == 'false' && steps.inpout.outputs.pinned == 'true'
         env:
           VERSION: ${{ steps.ver.outputs.version }}
         run: |
