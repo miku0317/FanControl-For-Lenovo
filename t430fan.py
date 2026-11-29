@@ -1,0 +1,1971 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+FanControl —— ThinkPad T430 風扇控制與系統監控（Windows 10/11）
+
+功能
+  * 風扇控制：BIOS 自動 / 智慧溫控曲線 / 手動等級 0–7 / 全速
+  * 監控：CPU 使用率、CPU 溫度、風扇轉速、EC 溫度感測器、
+          電池電量、電池健康度、電池溫度、充放電功率（W）、電壓、電流
+
+硬體存取
+  * 風扇與溫度：經 ThinkPad 內嵌控制器（EC，I/O port 0x62/0x66）
+      - 0x2F  風扇控制暫存器（bit7=EC 自動, bit6=全速/disengaged, bit0-2=等級）
+      - 0x84/0x85 風扇轉速（低/高位元組）
+      - 0x78–0x7F 溫度感測器（0x78 = CPU）
+    需要 inpoutx64.dll（或 WinRing0x64.dll + .sys）並以系統管理員身分執行。
+  * 電池：Windows 電池驅動 IOCTL（不需額外驅動）
+  * CPU 使用率：GetSystemTimes
+
+只使用 Python 標準函式庫（ctypes + tkinter）。
+在非 Windows 系統或加上 --demo 參數時以模擬資料執行（方便測試介面）。
+"""
+
+import atexit
+import ctypes
+import json
+import math
+import os
+import queue
+import subprocess
+import sys
+import threading
+import time
+import uuid
+from collections import deque
+
+import tkinter as tk
+from tkinter import font as tkfont
+from tkinter import messagebox
+
+APP_NAME = "FanControl"
+VERSION = "1.1.0"   # 發佈新版請用 release.py 更新
+IS_WIN = sys.platform == "win32"
+IS_64 = ctypes.sizeof(ctypes.c_void_p) == 8
+
+u8, u16, u32, i32 = ctypes.c_uint8, ctypes.c_uint16, ctypes.c_uint32, ctypes.c_int32
+c_void_p = ctypes.c_void_p
+
+
+# ════════════════════════════════════════════════════════════════════
+#  路徑 / 權限
+# ════════════════════════════════════════════════════════════════════
+def app_dir():
+    if getattr(sys, "frozen", False):
+        return os.path.dirname(sys.executable)
+    return os.path.dirname(os.path.abspath(__file__))
+
+
+def search_dirs():
+    dirs = [app_dir()]
+    mei = getattr(sys, "_MEIPASS", None)
+    if mei:
+        dirs.append(mei)
+    return dirs
+
+
+def is_admin():
+    if not IS_WIN:
+        return hasattr(os, "geteuid") and os.geteuid() == 0
+    try:
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except Exception:
+        return False
+
+
+def relaunch_as_admin():
+    """以 UAC 提權重新啟動自己。成功送出要求則回傳 True。"""
+    if getattr(sys, "frozen", False):
+        exe = sys.executable
+        params = subprocess.list2cmdline(sys.argv[1:])
+    else:
+        exe = sys.executable
+        # 若以 python.exe 啟動，改用 pythonw.exe 避免多一個主控台視窗
+        w = os.path.join(os.path.dirname(exe), "pythonw.exe")
+        if os.path.isfile(w):
+            exe = w
+        params = subprocess.list2cmdline([os.path.abspath(__file__)] + sys.argv[1:])
+    rc = ctypes.windll.shell32.ShellExecuteW(None, "runas", exe, params, None, 1)
+    return rc > 32
+
+
+# ════════════════════════════════════════════════════════════════════
+#  設定檔
+# ════════════════════════════════════════════════════════════════════
+DEFAULT_CONFIG = {
+    "mode": "bios",              # bios | smart | manual
+    "manual_level": 3,           # 0–7，8 = 全速
+    # 智慧曲線：[溫度°C, 等級]；溫度 >= 該點即使用該等級。等級 8 = 全速
+    "curve": [[0, 1], [50, 2], [58, 3], [65, 4], [70, 5], [75, 7], [80, 8]],
+    "hysteresis": 4,             # 降速遲滯（°C）
+    "critical_temp": 85,         # 超過此溫度強制全速（BIOS 模式除外）
+    "poll_interval": 1.0,        # 秒
+    "battery_temp_ec_reg": 0x7C, # 電池溫度的 EC 感測器位址（Windows 驅動不提供時使用）
+    "minimize_to_tray": True,    # 最小化時縮到系統匣
+    "close_to_tray": False,      # 按視窗 X 時縮到系統匣（不結束程式）
+    "start_minimized": False,    # 啟動時直接最小化
+}
+
+
+def config_path():
+    return os.path.join(app_dir(), "t430fan_config.json")
+
+
+def load_config():
+    cfg = json.loads(json.dumps(DEFAULT_CONFIG))
+    try:
+        with open(config_path(), "r", encoding="utf-8") as f:
+            data = json.load(f)
+        for k in cfg:
+            if k in data:
+                cfg[k] = data[k]
+    except (OSError, ValueError):
+        pass
+    # 基本驗證
+    if cfg["mode"] not in ("bios", "smart", "manual"):
+        cfg["mode"] = "bios"
+    cfg["manual_level"] = int(min(8, max(0, int(cfg["manual_level"]))))
+    try:
+        cfg["curve"] = validate_curve(cfg["curve"])
+    except ValueError:
+        cfg["curve"] = DEFAULT_CONFIG["curve"]
+    cfg["hysteresis"] = int(min(15, max(0, int(cfg["hysteresis"]))))
+    cfg["critical_temp"] = int(min(100, max(60, int(cfg["critical_temp"]))))
+    cfg["poll_interval"] = float(min(5.0, max(0.5, float(cfg["poll_interval"]))))
+    cfg["battery_temp_ec_reg"] = int(cfg["battery_temp_ec_reg"]) & 0xFF
+    for k in ("minimize_to_tray", "close_to_tray", "start_minimized"):
+        cfg[k] = bool(cfg[k])
+    return cfg
+
+
+def save_config(cfg):
+    try:
+        with open(config_path(), "w", encoding="utf-8") as f:
+            json.dump(cfg, f, ensure_ascii=False, indent=2)
+        return True
+    except OSError:
+        return False
+
+
+def validate_curve(points):
+    pts = []
+    for p in points:
+        t, l = int(p[0]), int(p[1])
+        if not (0 <= t <= 110):
+            raise ValueError(f"溫度 {t} 超出 0–110")
+        if not (0 <= l <= 8):
+            raise ValueError(f"等級 {l} 超出 0–8")
+        pts.append([t, l])
+    if not pts:
+        raise ValueError("曲線至少需要一個點")
+    pts.sort(key=lambda p: p[0])
+    for a, b in zip(pts, pts[1:]):
+        if a[0] == b[0]:
+            raise ValueError(f"溫度 {a[0]} 重複")
+        if b[1] < a[1]:
+            raise ValueError("溫度越高，等級不可越低")
+    return pts
+
+
+# ════════════════════════════════════════════════════════════════════
+#  I/O Port 存取（InpOut / WinRing0）
+# ════════════════════════════════════════════════════════════════════
+class PortIOError(Exception):
+    pass
+
+
+class PortIO:
+    """透過第三方核心驅動讀寫 x86 I/O port。"""
+
+    def __init__(self):
+        self.backend = None
+        self._in = self._out = None
+        self._close = None
+        errors = []
+        for loader in (self._load_inpout, self._load_winring0):
+            try:
+                loader()
+                return
+            except Exception as e:  # noqa: BLE001
+                errors.append(str(e))
+        raise PortIOError("\n".join(errors))
+
+    @staticmethod
+    def _find(name):
+        for d in search_dirs():
+            p = os.path.join(d, name)
+            if os.path.isfile(p):
+                return p
+        return None
+
+    def _load_inpout(self):
+        name = "inpoutx64.dll" if IS_64 else "inpout32.dll"
+        path = self._find(name)
+        if not path:
+            raise PortIOError(f"找不到 {name}")
+        dll = ctypes.WinDLL(path)
+        dll.IsInpOutDriverOpen.restype = ctypes.c_int
+        if not dll.IsInpOutDriverOpen():
+            raise PortIOError(
+                "InpOut 驅動無法啟動（需系統管理員權限；或被「記憶體完整性」/"
+                "易受攻擊驅動程式封鎖清單阻擋）")
+        dll.DlPortReadPortUchar.argtypes = [u16]
+        dll.DlPortReadPortUchar.restype = u8
+        dll.DlPortWritePortUchar.argtypes = [u16, u8]
+        dll.DlPortWritePortUchar.restype = None
+        self._in, self._out = dll.DlPortReadPortUchar, dll.DlPortWritePortUchar
+        self.backend = "InpOut"
+
+    def _load_winring0(self):
+        name = "WinRing0x64.dll" if IS_64 else "WinRing0.dll"
+        path = self._find(name)
+        if not path:
+            raise PortIOError(f"找不到 {name}")
+        dll = ctypes.WinDLL(path)
+        dll.InitializeOls.restype = ctypes.c_int
+        if not dll.InitializeOls():
+            raise PortIOError("WinRing0 初始化失敗（驅動被封鎖或缺少 .sys 檔）")
+        dll.ReadIoPortByte.argtypes = [u16]
+        dll.ReadIoPortByte.restype = u8
+        dll.WriteIoPortByte.argtypes = [u16, u8]
+        dll.WriteIoPortByte.restype = None
+        self._in, self._out = dll.ReadIoPortByte, dll.WriteIoPortByte
+        self._close = dll.DeinitializeOls
+        self.backend = "WinRing0"
+
+    def inb(self, port):
+        return self._in(port) & 0xFF
+
+    def outb(self, port, value):
+        self._out(port, value & 0xFF)
+
+    def close(self):
+        if self._close:
+            try:
+                self._close()
+            except Exception:  # noqa: BLE001
+                pass
+            self._close = None
+
+
+# ════════════════════════════════════════════════════════════════════
+#  ACPI 內嵌控制器（EC）協定
+# ════════════════════════════════════════════════════════════════════
+EC_DATA, EC_CMD = 0x62, 0x66
+EC_OBF, EC_IBF = 0x01, 0x02
+EC_RD, EC_WR = 0x80, 0x81
+
+FAN_REG = 0x2F
+FAN_RPM_LO, FAN_RPM_HI = 0x84, 0x85
+FAN_AUTO, FAN_FULL = 0x80, 0x40
+TEMP_REGS = list(range(0x78, 0x80))
+TEMP_NAMES = {0x78: "CPU"}
+
+
+class ECError(Exception):
+    pass
+
+
+class EmbeddedController:
+    def __init__(self, io):
+        self.io = io
+        self.lock = threading.Lock()
+
+    def _wait(self, mask, want, timeout=0.05):
+        end = time.perf_counter() + timeout
+        while True:
+            if (self.io.inb(EC_CMD) & mask) == want:
+                return True
+            if time.perf_counter() > end:
+                return False
+
+    def _idle(self):
+        # 等待 Windows ACPI 驅動完成可能進行中的交易
+        if self._wait(EC_IBF | EC_OBF, 0, 0.05):
+            return True
+        if self.io.inb(EC_CMD) & EC_OBF:   # 殘留資料，讀掉
+            self.io.inb(EC_DATA)
+        return self._wait(EC_IBF, 0, 0.05)
+
+    def read(self, addr):
+        with self.lock:
+            for _ in range(5):
+                if not self._idle():
+                    continue
+                self.io.outb(EC_CMD, EC_RD)
+                if not self._wait(EC_IBF, 0):
+                    continue
+                self.io.outb(EC_DATA, addr)
+                if not self._wait(EC_OBF, EC_OBF):
+                    continue
+                return self.io.inb(EC_DATA)
+                # （不會到這裡）
+            raise ECError(f"EC 讀取逾時 0x{addr:02X}")
+
+    def write(self, addr, value):
+        with self.lock:
+            for _ in range(5):
+                if not self._idle():
+                    continue
+                self.io.outb(EC_CMD, EC_WR)
+                if not self._wait(EC_IBF, 0):
+                    continue
+                self.io.outb(EC_DATA, addr)
+                if not self._wait(EC_IBF, 0):
+                    continue
+                self.io.outb(EC_DATA, value)
+                if not self._wait(EC_IBF, 0):
+                    continue
+                return
+            raise ECError(f"EC 寫入逾時 0x{addr:02X}")
+
+
+def fan_reg_matches(want, reg):
+    if reg is None:
+        return False
+    if want == FAN_AUTO:
+        return bool(reg & FAN_AUTO) and not reg & FAN_FULL
+    if want == FAN_FULL:
+        return bool(reg & FAN_FULL)
+    return reg == want
+
+
+def describe_fan_reg(reg):
+    if reg is None:
+        return "未知"
+    if reg & FAN_FULL:
+        return "全速"
+    if reg & FAN_AUTO:
+        return "BIOS 自動"
+    return f"等級 {reg & 7}"
+
+
+def level_text(level):
+    return "全速" if level >= 8 else f"等級 {level}"
+
+
+# ════════════════════════════════════════════════════════════════════
+#  硬體後端
+# ════════════════════════════════════════════════════════════════════
+def _valid_temp(v):
+    return v if v is not None and 0 < v < 0x80 else None
+
+
+class ECHardware:
+    can_control = True
+
+    def __init__(self, io):
+        self.io = io
+        self.ec = EmbeddedController(io)
+        self.name = f"EC 已連線（{io.backend}）"
+        self.ec.read(FAN_REG)   # 連線測試
+
+    def read_temps(self):
+        out = []
+        for r in TEMP_REGS:
+            try:
+                out.append(_valid_temp(self.ec.read(r)))
+            except ECError:
+                out.append(None)
+        return out
+
+    def read_reg(self, reg):
+        try:
+            return _valid_temp(self.ec.read(reg))
+        except ECError:
+            return None
+
+    def read_fan(self):
+        try:
+            reg = self.ec.read(FAN_REG)
+        except ECError:
+            reg = None
+        try:
+            rpm = self.ec.read(FAN_RPM_HI) << 8 | self.ec.read(FAN_RPM_LO)
+            if rpm > 10000:
+                rpm = None
+        except ECError:
+            rpm = None
+        return reg, rpm
+
+    def write_fan(self, raw):
+        self.ec.write(FAN_REG, raw)
+
+    def close(self):
+        try:
+            self.ec.write(FAN_REG, FAN_AUTO)
+        except Exception:  # noqa: BLE001
+            pass
+        self.io.close()
+
+
+class WmiThermal(threading.Thread):
+    """沒有 EC 驅動時的 CPU 溫度備援（ACPI Thermal Zone，透過 PowerShell）。"""
+
+    def __init__(self):
+        super().__init__(daemon=True)
+        self.value = None
+        self.stop_event = threading.Event()
+
+    def run(self):
+        cmd = ["powershell", "-NoProfile", "-NonInteractive", "-Command",
+               "(Get-CimInstance -Namespace root/wmi -ClassName "
+               "MSAcpi_ThermalZoneTemperature -ErrorAction Stop | "
+               "ForEach-Object { $_.CurrentTemperature }) -join ','"]
+        while not self.stop_event.is_set():
+            try:
+                out = subprocess.run(cmd, capture_output=True, text=True, timeout=15,
+                                     creationflags=0x08000000).stdout.strip()
+                vals = [int(x) / 10.0 - 273.15 for x in out.split(",") if x.strip().isdigit()]
+                vals = [v for v in vals if 0 < v < 130]
+                self.value = round(max(vals)) if vals else None
+            except Exception:  # noqa: BLE001
+                self.value = None
+            self.stop_event.wait(5)
+
+
+class MonitorOnlyHardware:
+    can_control = False
+
+    def __init__(self, reason):
+        self.name = "僅監控模式（風扇控制停用）"
+        self.reason = reason
+        self.wmi = WmiThermal() if IS_WIN else None
+        if self.wmi:
+            self.wmi.start()
+
+    def read_temps(self):
+        t = self.wmi.value if self.wmi else None
+        return [t] + [None] * 7
+
+    def read_reg(self, reg):
+        return None
+
+    def read_fan(self):
+        return None, None
+
+    def write_fan(self, raw):
+        raise ECError("沒有 EC 存取")
+
+    def close(self):
+        if self.wmi:
+            self.wmi.stop_event.set()
+
+
+class DemoHardware:
+    """模擬 EC，供非 Windows 測試介面使用。"""
+    can_control = True
+
+    def __init__(self):
+        self.name = "展示模式（模擬資料）"
+        self.reg = FAN_AUTO
+        self.temp = 50.0
+        self.rpm = 2000.0
+        self.t0 = time.time()
+
+    def load(self):
+        return 0.5 + 0.5 * math.sin((time.time() - self.t0) / 15)
+
+    def _level(self):
+        if self.reg & FAN_FULL:
+            return 8
+        if self.reg & FAN_AUTO:
+            return min(7, max(0, int((self.temp - 40) / 6)))
+        return self.reg & 7
+
+    def read_temps(self):
+        target = 42 + self.load() * 48 - self._level() * 2.0
+        self.temp += (target - self.temp) * 0.2
+        t = round(self.temp)
+        return [t, t - 7, None, None, 33, None, None, None]
+
+    def read_reg(self, reg):
+        return self.read_temps()[reg - 0x78] if 0x78 <= reg <= 0x7F else None
+
+    def read_fan(self):
+        lvl = self._level()
+        target = 0 if lvl == 0 else 1900 + lvl * 330 + (700 if lvl == 8 else 0)
+        self.rpm += (target - self.rpm) * 0.35
+        return self.reg, int(self.rpm)
+
+    def write_fan(self, raw):
+        self.reg = raw
+
+    def close(self):
+        self.reg = FAN_AUTO
+
+
+# ════════════════════════════════════════════════════════════════════
+#  CPU 使用率
+# ════════════════════════════════════════════════════════════════════
+class CpuUsage:
+    def __init__(self):
+        self.k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        self.prev = self._times()
+
+    def _times(self):
+        i, k, u = ctypes.c_uint64(), ctypes.c_uint64(), ctypes.c_uint64()
+        if not self.k32.GetSystemTimes(ctypes.byref(i), ctypes.byref(k), ctypes.byref(u)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        return i.value, k.value, u.value
+
+    def read(self):
+        cur = self._times()
+        di, dk, du = (c - p for c, p in zip(cur, self.prev))
+        self.prev = cur
+        total = dk + du          # kernel 時間包含 idle
+        if total <= 0:
+            return None
+        return max(0.0, min(100.0, (total - di) * 100.0 / total))
+
+
+class DemoCpu:
+    def __init__(self, hw):
+        self.hw = hw
+
+    def read(self):
+        return max(0.0, min(100.0, self.hw.load() * 90 + 5 + (time.time() * 7 % 6)))
+
+
+# ════════════════════════════════════════════════════════════════════
+#  電池（Windows Battery IOCTL）
+# ════════════════════════════════════════════════════════════════════
+class GUID(ctypes.Structure):
+    _fields_ = [("Data1", u32), ("Data2", u16), ("Data3", u16), ("Data4", u8 * 8)]
+
+    @classmethod
+    def from_str(cls, s):
+        g = uuid.UUID(s)
+        return cls(g.time_low, g.time_mid, g.time_hi_version, (u8 * 8)(*g.bytes[8:]))
+
+
+class SP_DEVICE_INTERFACE_DATA(ctypes.Structure):
+    _fields_ = [("cbSize", u32), ("InterfaceClassGuid", GUID),
+                ("Flags", u32), ("Reserved", ctypes.c_size_t)]
+
+
+class BATTERY_QUERY_INFORMATION(ctypes.Structure):
+    _fields_ = [("BatteryTag", u32), ("InformationLevel", ctypes.c_int), ("AtRate", i32)]
+
+
+class BATTERY_INFORMATION(ctypes.Structure):
+    _fields_ = [("Capabilities", u32), ("Technology", u8), ("Reserved", u8 * 3),
+                ("Chemistry", u8 * 4), ("DesignedCapacity", u32),
+                ("FullChargedCapacity", u32), ("DefaultAlert1", u32),
+                ("DefaultAlert2", u32), ("CriticalBias", u32), ("CycleCount", u32)]
+
+
+class BATTERY_WAIT_STATUS(ctypes.Structure):
+    _fields_ = [("BatteryTag", u32), ("Timeout", u32), ("PowerState", u32),
+                ("LowCapacity", u32), ("HighCapacity", u32)]
+
+
+class BATTERY_STATUS(ctypes.Structure):
+    _fields_ = [("PowerState", u32), ("Capacity", u32), ("Voltage", u32), ("Rate", i32)]
+
+
+GUID_DEVICE_BATTERY = "72631e54-78a4-11d0-bcf7-00aa00b7b32a"
+IOCTL_BATTERY_QUERY_TAG = 0x294040
+IOCTL_BATTERY_QUERY_INFORMATION = 0x294044
+IOCTL_BATTERY_QUERY_STATUS = 0x29404C
+BI_INFORMATION, BI_TEMPERATURE, BI_DEVICE_NAME, BI_MANUFACTURER = 0, 2, 4, 6
+BATTERY_POWER_ON_LINE, BATTERY_DISCHARGING, BATTERY_CHARGING = 1, 2, 4
+BATTERY_CAPACITY_RELATIVE = 0x40000000
+UNKNOWN_U32 = 0xFFFFFFFF
+UNKNOWN_RATE = -0x80000000
+
+
+class WinBatteryReader:
+    def __init__(self):
+        self.sa = ctypes.WinDLL("setupapi", use_last_error=True)
+        self.k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        sa, k = self.sa, self.k32
+        sa.SetupDiGetClassDevsW.argtypes = [ctypes.POINTER(GUID), ctypes.c_wchar_p, c_void_p, u32]
+        sa.SetupDiGetClassDevsW.restype = c_void_p
+        sa.SetupDiEnumDeviceInterfaces.argtypes = [c_void_p, c_void_p, ctypes.POINTER(GUID), u32,
+                                                   ctypes.POINTER(SP_DEVICE_INTERFACE_DATA)]
+        sa.SetupDiEnumDeviceInterfaces.restype = ctypes.c_int
+        sa.SetupDiGetDeviceInterfaceDetailW.argtypes = [
+            c_void_p, ctypes.POINTER(SP_DEVICE_INTERFACE_DATA), c_void_p, u32,
+            ctypes.POINTER(u32), c_void_p]
+        sa.SetupDiGetDeviceInterfaceDetailW.restype = ctypes.c_int
+        sa.SetupDiDestroyDeviceInfoList.argtypes = [c_void_p]
+        k.CreateFileW.argtypes = [ctypes.c_wchar_p, u32, u32, c_void_p, u32, u32, c_void_p]
+        k.CreateFileW.restype = c_void_p
+        k.DeviceIoControl.argtypes = [c_void_p, u32, c_void_p, u32, c_void_p, u32,
+                                      ctypes.POINTER(u32), c_void_p]
+        k.DeviceIoControl.restype = ctypes.c_int
+        k.CloseHandle.argtypes = [c_void_p]
+        self.guid = GUID.from_str(GUID_DEVICE_BATTERY)
+        self.invalid = c_void_p(-1).value
+        self.devs = []
+        self.last_enum = 0.0
+
+    # ---- 列舉 ----
+    def _enumerate(self):
+        self.close()
+        self.last_enum = time.monotonic()
+        hdev = self.sa.SetupDiGetClassDevsW(ctypes.byref(self.guid), None, None, 0x02 | 0x10)
+        if not hdev or hdev == self.invalid:
+            return
+        try:
+            for idx in range(8):
+                did = SP_DEVICE_INTERFACE_DATA()
+                did.cbSize = ctypes.sizeof(did)
+                if not self.sa.SetupDiEnumDeviceInterfaces(hdev, None, ctypes.byref(self.guid),
+                                                           idx, ctypes.byref(did)):
+                    break
+                need = u32(0)
+                self.sa.SetupDiGetDeviceInterfaceDetailW(hdev, ctypes.byref(did), None, 0,
+                                                         ctypes.byref(need), None)
+                if need.value < 8:
+                    continue
+                buf = ctypes.create_string_buffer(need.value)
+                u32.from_buffer(buf).value = 8 if IS_64 else 6
+                if not self.sa.SetupDiGetDeviceInterfaceDetailW(
+                        hdev, ctypes.byref(did), ctypes.addressof(buf), need.value, None, None):
+                    continue
+                path = ctypes.wstring_at(ctypes.addressof(buf) + 4)
+                h = self.k32.CreateFileW(path, 0xC0000000, 0x3, None, 3, 0x80, None)
+                if not h or h == self.invalid:
+                    continue
+                self.devs.append({"handle": h, "tag": None, "static": None,
+                                  "static_t": 0.0, "temp_ok": True})
+        finally:
+            self.sa.SetupDiDestroyDeviceInfoList(hdev)
+
+    def _ioctl(self, h, code, inobj, outobj):
+        ret = u32(0)
+        ok = self.k32.DeviceIoControl(
+            h, code,
+            ctypes.addressof(inobj) if inobj is not None else None,
+            ctypes.sizeof(inobj) if inobj is not None else 0,
+            ctypes.addressof(outobj), ctypes.sizeof(outobj), ctypes.byref(ret), None)
+        if not ok:
+            raise ctypes.WinError(ctypes.get_last_error())
+        return ret.value
+
+    def _query(self, d, level, out):
+        q = BATTERY_QUERY_INFORMATION(d["tag"], level, 0)
+        self._ioctl(d["handle"], IOCTL_BATTERY_QUERY_INFORMATION, q, out)
+        return out
+
+    # ---- 讀取 ----
+    def read(self):
+        if not self.devs or time.monotonic() - self.last_enum > 60:
+            self._enumerate()
+        result = []
+        for d in self.devs:
+            try:
+                b = self._read_one(d)
+                if b:
+                    result.append(b)
+            except OSError:
+                d["tag"] = None
+        return result
+
+    def _read_one(self, d):
+        h = d["handle"]
+        if d["tag"] is None:
+            wait, tag = u32(0), u32(0)
+            self._ioctl(h, IOCTL_BATTERY_QUERY_TAG, wait, tag)
+            if tag.value == 0:
+                return None
+            d["tag"], d["static"] = tag.value, None
+        now = time.monotonic()
+        if d["static"] is None or now - d["static_t"] > 30:
+            bi = self._query(d, BI_INFORMATION, BATTERY_INFORMATION())
+            st = {
+                "relative": bool(bi.Capabilities & BATTERY_CAPACITY_RELATIVE),
+                "chem": bytes(bi.Chemistry).split(b"\0")[0].decode("ascii", "ignore"),
+                "designed": bi.DesignedCapacity,
+                "full": bi.FullChargedCapacity,
+                "cycles": bi.CycleCount,
+            }
+            for key, level in (("name", BI_DEVICE_NAME), ("maker", BI_MANUFACTURER)):
+                try:
+                    st[key] = self._query(d, level, (ctypes.c_wchar * 128)()).value.strip()
+                except OSError:
+                    st[key] = ""
+            d["static"], d["static_t"] = st, now
+        st = d["static"]
+
+        ws = BATTERY_WAIT_STATUS(d["tag"], 0, 0, 0, 0)
+        bs = BATTERY_STATUS()
+        self._ioctl(h, IOCTL_BATTERY_QUERY_STATUS, ws, bs)
+
+        temp = None
+        if d["temp_ok"]:
+            try:
+                t = self._query(d, BI_TEMPERATURE, u32()).value
+                temp = t / 10.0 - 273.15 if 0 < t < 4000 else None
+                if temp is not None and not (-20 < temp < 100):
+                    temp = None
+            except OSError:
+                d["temp_ok"] = False   # 驅動不支援（多數 ACPI 電池）
+
+        b = dict(st)
+        b["state"] = bs.PowerState
+        b["capacity"] = None if bs.Capacity == UNKNOWN_U32 else bs.Capacity
+        b["voltage"] = None if bs.Voltage in (UNKNOWN_U32, 0) else bs.Voltage
+        rate = None if bs.Rate == UNKNOWN_RATE or st["relative"] else bs.Rate
+        if rate is not None and bs.PowerState & BATTERY_DISCHARGING and rate > 0:
+            rate = -rate
+        b["rate"] = rate
+        b["temp"] = temp
+        return b
+
+    def close(self):
+        for d in self.devs:
+            self.k32.CloseHandle(d["handle"])
+        self.devs = []
+
+
+class DemoBattery:
+    def __init__(self):
+        self.cap = 41000.0
+        self.t = time.monotonic()
+
+    def read(self):
+        now = time.monotonic()
+        rate = -11800 + 1500 * math.sin(now / 9)
+        self.cap = max(2000.0, self.cap + rate * (now - self.t) / 3600)
+        self.t = now
+        return [{"relative": False, "chem": "LION", "designed": 56160, "full": 47380,
+                 "cycles": 312, "name": "45N1001", "maker": "SANYO",
+                 "state": BATTERY_DISCHARGING, "capacity": int(self.cap),
+                 "voltage": 11420, "rate": int(rate), "temp": None}]
+
+
+# ════════════════════════════════════════════════════════════════════
+#  風扇控制邏輯
+# ════════════════════════════════════════════════════════════════════
+class FanController:
+    def __init__(self, hw, cfg):
+        self.hw = hw
+        self.cfg = cfg
+        self.lock = threading.Lock()
+        self.smart_level = None
+        self.emergency = False
+        self.temp_fail = 0
+        self.target = None          # 目前程式要求的等級（0–8）或 None = BIOS
+        self.status = ""
+
+    # ---- GUI 呼叫 ----
+    def set_mode(self, mode):
+        with self.lock:
+            self.cfg["mode"] = mode
+            self.smart_level = None
+
+    def set_manual(self, level):
+        with self.lock:
+            self.cfg["manual_level"] = int(level)
+
+    def set_curve(self, curve):
+        with self.lock:
+            self.cfg["curve"] = curve
+            self.smart_level = None
+
+    def set_option(self, key, value):
+        with self.lock:
+            self.cfg[key] = value
+
+    # ---- 計算 ----
+    @staticmethod
+    def curve_level(curve, temp):
+        level = curve[0][1]
+        for t, l in curve:
+            if temp >= t:
+                level = l
+        return level
+
+    def _smart(self, temp, curve, hyst):
+        lvl = self.curve_level(curve, temp)
+        cur = self.smart_level
+        if cur is not None and lvl < cur:
+            # 降速遲滯：溫度需低於門檻 hyst 度才降
+            if self.curve_level(curve, temp + hyst) >= cur:
+                lvl = cur
+        self.smart_level = lvl
+        return lvl
+
+    def step(self, temp, fan_reg):
+        """由監控執行緒每輪呼叫一次。"""
+        if not self.hw.can_control:
+            self.target = None
+            return
+        with self.lock:
+            mode = self.cfg["mode"]
+            manual = self.cfg["manual_level"]
+            curve = [list(p) for p in self.cfg["curve"]]
+            hyst = self.cfg["hysteresis"]
+            crit = self.cfg["critical_temp"]
+
+        try:
+            if mode == "bios":
+                self.emergency = False
+                self.target = None
+                self.status = "BIOS 自動控制中"
+                if not fan_reg_matches(FAN_AUTO, fan_reg):
+                    self.hw.write_fan(FAN_AUTO)
+                return
+
+            if temp is None:
+                self.temp_fail += 1
+                if self.temp_fail >= 3:
+                    self.target = None
+                    self.status = "⚠ 無法讀取 CPU 溫度，已暫時交回 BIOS 控制"
+                    if not fan_reg_matches(FAN_AUTO, fan_reg):
+                        self.hw.write_fan(FAN_AUTO)
+                return
+            self.temp_fail = 0
+
+            if temp >= crit:
+                self.emergency = True
+            elif self.emergency and temp <= crit - 5:
+                self.emergency = False
+
+            if self.emergency:
+                level = 8
+                self.status = (f"⚠ 過熱保護：{temp}°C，強制全速"
+                               f"（≥{crit}°C 觸發，≤{crit - 5}°C 解除）")
+            elif mode == "smart":
+                level = self._smart(temp, curve, hyst)
+                self.status = f"智慧曲線：{temp}°C → {level_text(level)}"
+            else:
+                level = manual
+                self.status = f"手動：{level_text(level)}"
+
+            self.target = level
+            raw = FAN_FULL if level >= 8 else level
+            if not fan_reg_matches(raw, fan_reg):
+                self.hw.write_fan(raw)
+        except ECError as e:
+            self.status = f"⚠ {e}"
+
+    def restore_bios(self):
+        if self.hw.can_control:
+            for _ in range(3):
+                try:
+                    self.hw.write_fan(FAN_AUTO)
+                    return
+                except Exception:  # noqa: BLE001
+                    time.sleep(0.05)
+
+
+# ════════════════════════════════════════════════════════════════════
+#  監控執行緒
+# ════════════════════════════════════════════════════════════════════
+class Monitor(threading.Thread):
+    def __init__(self, hw, cpu, battery, controller, cfg):
+        super().__init__(daemon=True)
+        self.hw, self.cpu, self.battery = hw, cpu, battery
+        self.controller, self.cfg = controller, cfg
+        self.stop_event = threading.Event()
+        self.lock = threading.Lock()
+        self.snapshot = {}
+
+    def get(self):
+        with self.lock:
+            return dict(self.snapshot)
+
+    def run(self):
+        while not self.stop_event.is_set():
+            t0 = time.monotonic()
+            try:
+                self._tick()
+            except Exception as e:  # noqa: BLE001  任何意外都先把風扇交回 BIOS
+                self.controller.restore_bios()
+                with self.lock:
+                    self.snapshot["error"] = f"監控錯誤：{e}"
+            interval = self.cfg["poll_interval"]
+            self.stop_event.wait(max(0.2, interval - (time.monotonic() - t0)))
+
+    def _tick(self):
+        snap = {}
+        try:
+            snap["cpu_usage"] = self.cpu.read() if self.cpu else None
+        except OSError:
+            snap["cpu_usage"] = None
+        temps = self.hw.read_temps()
+        snap["ec_temps"] = temps
+        snap["cpu_temp"] = temps[0]
+        reg, rpm = self.hw.read_fan()
+        snap["fan_reg"], snap["fan_rpm"] = reg, rpm
+        try:
+            snap["batteries"] = self.battery.read() if self.battery else []
+        except OSError:
+            snap["batteries"] = []
+        ecreg = self.cfg["battery_temp_ec_reg"]
+        snap["bat_ec_temp"] = (temps[ecreg - 0x78] if 0x78 <= ecreg <= 0x7F
+                               else self.hw.read_reg(ecreg))
+        self.controller.step(snap["cpu_temp"], reg)
+        snap["target"] = self.controller.target
+        snap["status"] = self.controller.status
+        snap["emergency"] = self.controller.emergency
+        snap["time"] = time.time()
+        with self.lock:
+            self.snapshot = snap
+
+
+# ════════════════════════════════════════════════════════════════════
+#  系統匣圖示（Windows，Win32 API）
+# ════════════════════════════════════════════════════════════════════
+class POINT(ctypes.Structure):
+    _fields_ = [("x", i32), ("y", i32)]
+
+
+class RECT(ctypes.Structure):
+    _fields_ = [("left", i32), ("top", i32), ("right", i32), ("bottom", i32)]
+
+
+class MSG(ctypes.Structure):
+    _fields_ = [("hwnd", c_void_p), ("message", u32), ("wParam", ctypes.c_size_t),
+                ("lParam", ctypes.c_ssize_t), ("time", u32), ("pt", POINT), ("lPrivate", u32)]
+
+
+class ICONINFO(ctypes.Structure):
+    _fields_ = [("fIcon", ctypes.c_int), ("xHotspot", u32), ("yHotspot", u32),
+                ("hbmMask", c_void_p), ("hbmColor", c_void_p)]
+
+
+class BITMAPINFOHEADER(ctypes.Structure):
+    _fields_ = [("biSize", u32), ("biWidth", i32), ("biHeight", i32), ("biPlanes", u16),
+                ("biBitCount", u16), ("biCompression", u32), ("biSizeImage", u32),
+                ("biXPelsPerMeter", i32), ("biYPelsPerMeter", i32), ("biClrUsed", u32),
+                ("biClrImportant", u32)]
+
+
+class BITMAPINFO(ctypes.Structure):
+    _fields_ = [("bmiHeader", BITMAPINFOHEADER), ("bmiColors", u32 * 1)]
+
+
+class NOTIFYICONDATAW(ctypes.Structure):
+    _fields_ = [("cbSize", u32), ("hWnd", c_void_p), ("uID", u32), ("uFlags", u32),
+                ("uCallbackMessage", u32), ("hIcon", c_void_p),
+                ("szTip", ctypes.c_wchar * 128), ("dwState", u32), ("dwStateMask", u32),
+                ("szInfo", ctypes.c_wchar * 256), ("uVersion", u32),
+                ("szInfoTitle", ctypes.c_wchar * 64), ("dwInfoFlags", u32),
+                ("guidItem", GUID), ("hBalloonIcon", c_void_p)]
+
+
+if IS_WIN:
+    WNDPROC = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, c_void_p, u32,
+                                 ctypes.c_size_t, ctypes.c_ssize_t)
+
+    class WNDCLASSW(ctypes.Structure):
+        _fields_ = [("style", u32), ("lpfnWndProc", WNDPROC), ("cbClsExtra", ctypes.c_int),
+                    ("cbWndExtra", ctypes.c_int), ("hInstance", c_void_p),
+                    ("hIcon", c_void_p), ("hCursor", c_void_p),
+                    ("hbrBackground", c_void_p), ("lpszMenuName", ctypes.c_wchar_p),
+                    ("lpszClassName", ctypes.c_wchar_p)]
+
+
+def hex_to_colorref(h):
+    return int(h[1:3], 16) | int(h[3:5], 16) << 8 | int(h[5:7], 16) << 16
+
+
+WM_APP = 0x8000
+NIM_ADD, NIM_MODIFY, NIM_DELETE = 0, 1, 2
+NIF_MESSAGE, NIF_ICON, NIF_TIP, NIF_INFO = 0x1, 0x2, 0x4, 0x10
+
+
+class TrayIcon(threading.Thread):
+    """系統匣圖示：顯示 CPU 溫度數字；左鍵還原視窗、右鍵選單。
+    在自己的執行緒跑 Win32 訊息迴圈，透過 queue 把事件交給 Tk 執行緒。"""
+
+    WM_TRAY = WM_APP + 1
+    WM_REFRESH = WM_APP + 2
+    WM_BALLOON = WM_APP + 3
+    MENU = ((2, "BIOS 自動", "bios"), (3, "智慧溫控曲線", "smart"), (4, "手動固定等級", "manual"))
+
+    def __init__(self, events):
+        super().__init__(daemon=True)
+        self.events = events
+        self.lock = threading.Lock()
+        self.ready = threading.Event()
+        self.ok = False
+        self.hwnd = None
+        self.hicon = None
+        self.msg_taskbar = 0
+        self._text, self._color, self._tip = "--", "#8b93a1", APP_NAME
+        self._balloon = None
+        self._mode, self._can = "bios", True
+
+    # ---- 給 Tk 執行緒呼叫（只送訊息，不直接碰視窗） ----
+    def start_and_wait(self, timeout=3.0):
+        self.start()
+        self.ready.wait(timeout)
+        return self.ok
+
+    def update(self, text, color, tip):
+        with self.lock:
+            changed = (text, color, tip) != (self._text, self._color, self._tip)
+            self._text, self._color, self._tip = text, color, tip
+        if changed:
+            self._post(self.WM_REFRESH)
+
+    def balloon(self, title, msg, warn=False):
+        with self.lock:
+            self._balloon = (title, msg, warn)
+        self._post(self.WM_BALLOON)
+
+    def set_menu_state(self, mode, can_control):
+        with self.lock:
+            self._mode, self._can = mode, can_control
+
+    def stop(self):
+        if self.ok and self.hwnd:
+            self._post(0x0010)   # WM_CLOSE
+            self.join(2)
+            self.ok = False
+
+    def _post(self, msg):
+        if self.ok and self.hwnd:
+            self.u.PostMessageW(self.hwnd, msg, 0, 0)
+
+    # ---- Win32 ----
+    def _bind_api(self):
+        u = self.u = ctypes.WinDLL("user32", use_last_error=True)
+        g = self.g = ctypes.WinDLL("gdi32", use_last_error=True)
+        s = self.s = ctypes.WinDLL("shell32", use_last_error=True)
+        k = self.k = ctypes.WinDLL("kernel32", use_last_error=True)
+        H, P = c_void_p, ctypes.POINTER
+        WP, LP = ctypes.c_size_t, ctypes.c_ssize_t
+        sig = {
+            (u, "RegisterClassW"): ([P(WNDCLASSW)], u16),
+            (u, "CreateWindowExW"): ([u32, ctypes.c_wchar_p, ctypes.c_wchar_p, u32, ctypes.c_int,
+                                      ctypes.c_int, ctypes.c_int, ctypes.c_int, H, H, H, H], H),
+            (u, "DefWindowProcW"): ([H, u32, WP, LP], LP),
+            (u, "GetMessageW"): ([P(MSG), H, u32, u32], ctypes.c_int),
+            (u, "TranslateMessage"): ([P(MSG)], ctypes.c_int),
+            (u, "DispatchMessageW"): ([P(MSG)], LP),
+            (u, "PostMessageW"): ([H, u32, WP, LP], ctypes.c_int),
+            (u, "PostQuitMessage"): ([ctypes.c_int], None),
+            (u, "DestroyWindow"): ([H], ctypes.c_int),
+            (u, "RegisterWindowMessageW"): ([ctypes.c_wchar_p], u32),
+            (u, "CreatePopupMenu"): ([], H),
+            (u, "AppendMenuW"): ([H, u32, ctypes.c_size_t, ctypes.c_wchar_p], ctypes.c_int),
+            (u, "SetMenuDefaultItem"): ([H, u32, u32], ctypes.c_int),
+            (u, "TrackPopupMenu"): ([H, u32, ctypes.c_int, ctypes.c_int, ctypes.c_int, H, H],
+                                    ctypes.c_int),
+            (u, "DestroyMenu"): ([H], ctypes.c_int),
+            (u, "SetForegroundWindow"): ([H], ctypes.c_int),
+            (u, "GetCursorPos"): ([P(POINT)], ctypes.c_int),
+            (u, "GetSystemMetrics"): ([ctypes.c_int], ctypes.c_int),
+            (u, "GetDC"): ([H], H),
+            (u, "ReleaseDC"): ([H, H], ctypes.c_int),
+            (u, "FillRect"): ([H, P(RECT), H], ctypes.c_int),
+            (u, "DrawTextW"): ([H, ctypes.c_wchar_p, ctypes.c_int, P(RECT), u32], ctypes.c_int),
+            (u, "CreateIconIndirect"): ([P(ICONINFO)], H),
+            (u, "DestroyIcon"): ([H], ctypes.c_int),
+            (g, "CreateCompatibleDC"): ([H], H),
+            (g, "CreateDIBSection"): ([H, P(BITMAPINFO), u32, P(c_void_p), H, u32], H),
+            (g, "CreateBitmap"): ([ctypes.c_int, ctypes.c_int, u32, u32, c_void_p], H),
+            (g, "SelectObject"): ([H, H], H),
+            (g, "DeleteObject"): ([H], ctypes.c_int),
+            (g, "DeleteDC"): ([H], ctypes.c_int),
+            (g, "CreateSolidBrush"): ([u32], H),
+            (g, "SetBkMode"): ([H, ctypes.c_int], ctypes.c_int),
+            (g, "SetTextColor"): ([H, u32], u32),
+            (g, "CreateFontW"): ([ctypes.c_int] * 5 + [u32] * 8 + [ctypes.c_wchar_p], H),
+            (s, "Shell_NotifyIconW"): ([u32, P(NOTIFYICONDATAW)], ctypes.c_int),
+            (k, "GetModuleHandleW"): ([ctypes.c_wchar_p], H),
+        }
+        for (dll, name), (args, res) in sig.items():
+            fn = getattr(dll, name)
+            fn.argtypes, fn.restype = args, res
+
+    def run(self):
+        try:
+            self._bind_api()
+            self._wndproc = WNDPROC(self._proc)        # 保留參考，避免被回收
+            hinst = self.k.GetModuleHandleW(None)
+            wc = WNDCLASSW()
+            wc.lpfnWndProc = self._wndproc
+            wc.hInstance = hinst
+            wc.lpszClassName = "FanControlTray"
+            self.u.RegisterClassW(ctypes.byref(wc))
+            self.hwnd = self.u.CreateWindowExW(0, wc.lpszClassName, APP_NAME, 0, 0, 0, 0, 0,
+                                               None, None, hinst, None)
+            if not self.hwnd:
+                raise ctypes.WinError(ctypes.get_last_error())
+            self.msg_taskbar = self.u.RegisterWindowMessageW("TaskbarCreated")
+            if not self._refresh_icon(add=True):
+                raise OSError("Shell_NotifyIcon 失敗")
+            self.ok = True
+        except Exception:  # noqa: BLE001
+            self.ok = False
+            self.ready.set()
+            return
+        self.ready.set()
+        msg = MSG()
+        while self.u.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+            self.u.TranslateMessage(ctypes.byref(msg))
+            self.u.DispatchMessageW(ctypes.byref(msg))
+        if self.hicon:
+            self.u.DestroyIcon(self.hicon)
+
+    def _make_icon(self, text, color):
+        u, g = self.u, self.g
+        size = u.GetSystemMetrics(49) or 16          # SM_CXSMICON（已含 DPI 縮放）
+        sdc = u.GetDC(None)
+        dc = g.CreateCompatibleDC(sdc)
+        bmi = BITMAPINFO()
+        h = bmi.bmiHeader
+        h.biSize, h.biWidth, h.biHeight = ctypes.sizeof(BITMAPINFOHEADER), size, -size
+        h.biPlanes, h.biBitCount = 1, 32
+        bits = c_void_p()
+        color_bmp = g.CreateDIBSection(sdc, ctypes.byref(bmi), 0, ctypes.byref(bits), None, 0)
+        mask_buf = ctypes.create_string_buffer(((size + 15) // 16) * 2 * size)
+        mask_bmp = g.CreateBitmap(size, size, 1, 1, mask_buf)
+        old_bmp = g.SelectObject(dc, color_bmp)
+        brush = g.CreateSolidBrush(hex_to_colorref(color))
+        rc = RECT(0, 0, size, size)
+        u.FillRect(dc, ctypes.byref(rc), brush)
+        fh = int(size * (0.62 if len(text) > 2 else 0.82))
+        font = g.CreateFontW(-fh, 0, 0, 0, 700, 0, 0, 0, 1, 0, 0, 4, 0, "Segoe UI")
+        old_font = g.SelectObject(dc, font)
+        g.SetBkMode(dc, 1)                           # TRANSPARENT
+        g.SetTextColor(dc, 0x000000)
+        u.DrawTextW(dc, text, -1, ctypes.byref(rc), 0x25)   # 置中、單行
+        g.SelectObject(dc, old_font)
+        g.SelectObject(dc, old_bmp)
+        if bits.value:                               # GDI 不寫 alpha，補成不透明
+            px = (ctypes.c_uint8 * (size * size * 4)).from_address(bits.value)
+            for i in range(3, size * size * 4, 4):
+                px[i] = 255
+        ii = ICONINFO(1, 0, 0, mask_bmp, color_bmp)
+        hicon = u.CreateIconIndirect(ctypes.byref(ii))
+        for obj in (font, brush, color_bmp, mask_bmp):
+            g.DeleteObject(obj)
+        g.DeleteDC(dc)
+        u.ReleaseDC(None, sdc)
+        return hicon
+
+    def _nid(self, flags):
+        n = NOTIFYICONDATAW()
+        n.cbSize = ctypes.sizeof(NOTIFYICONDATAW)
+        n.hWnd, n.uID, n.uFlags = self.hwnd, 1, flags
+        n.uCallbackMessage, n.hIcon = self.WM_TRAY, self.hicon
+        with self.lock:
+            n.szTip = self._tip[:127]
+        return n
+
+    def _refresh_icon(self, add=False):
+        with self.lock:
+            text, color = self._text, self._color
+        old, self.hicon = self.hicon, self._make_icon(text, color)
+        ok = self.s.Shell_NotifyIconW(NIM_ADD if add else NIM_MODIFY,
+                                      ctypes.byref(self._nid(NIF_MESSAGE | NIF_ICON | NIF_TIP)))
+        if old:
+            self.u.DestroyIcon(old)
+        return ok
+
+    def _show_balloon(self):
+        with self.lock:
+            b, self._balloon = self._balloon, None
+        if not b:
+            return
+        n = self._nid(NIF_INFO)
+        n.szInfoTitle, n.szInfo = b[0][:63], b[1][:255]
+        n.dwInfoFlags = 2 if b[2] else 1             # NIIF_WARNING / NIIF_INFO
+        self.s.Shell_NotifyIconW(NIM_MODIFY, ctypes.byref(n))
+
+    def _menu(self):
+        u = self.u
+        with self.lock:
+            mode, can = self._mode, self._can
+        m = u.CreatePopupMenu()
+        u.AppendMenuW(m, 0, 1, "顯示主視窗")
+        u.SetMenuDefaultItem(m, 1, 0)
+        u.AppendMenuW(m, 0x800, 0, None)             # 分隔線
+        for cid, label, val in self.MENU:
+            flags = (0x8 if val == mode else 0) | (0x1 if not can else 0)  # 勾選 / 停用
+            u.AppendMenuW(m, flags, cid, label)
+        u.AppendMenuW(m, 0x800, 0, None)
+        u.AppendMenuW(m, 0, 9, "結束（風扇交回 BIOS）")
+        pt = POINT()
+        u.GetCursorPos(ctypes.byref(pt))
+        u.SetForegroundWindow(self.hwnd)
+        cmd = u.TrackPopupMenu(m, 0x100 | 0x80 | 0x2, pt.x, pt.y, 0, self.hwnd, None)
+        u.PostMessageW(self.hwnd, 0, 0, 0)
+        u.DestroyMenu(m)
+        if cmd == 1:
+            self.events.put(("show",))
+        elif cmd == 9:
+            self.events.put(("exit",))
+        else:
+            for cid, _, val in self.MENU:
+                if cmd == cid:
+                    self.events.put(("mode", val))
+
+    def _proc(self, hwnd, msg, wp, lp):
+        try:
+            if msg == self.WM_TRAY:
+                ev = lp & 0xFFFF
+                if ev in (0x0202, 0x0203):           # 左鍵放開 / 雙擊
+                    self.events.put(("show",))
+                elif ev in (0x0205, 0x007B):         # 右鍵放開 / 內容選單
+                    self._menu()
+                return 0
+            if msg == self.WM_REFRESH:
+                self._refresh_icon()
+                return 0
+            if msg == self.WM_BALLOON:
+                self._show_balloon()
+                return 0
+            if self.msg_taskbar and msg == self.msg_taskbar:   # 檔案總管重新啟動
+                self._refresh_icon(add=True)
+                return 0
+            if msg == 0x0010:                        # WM_CLOSE
+                self.s.Shell_NotifyIconW(NIM_DELETE, ctypes.byref(self._nid(0)))
+                self.u.DestroyWindow(hwnd)
+                return 0
+            if msg == 0x0002:                        # WM_DESTROY
+                self.u.PostQuitMessage(0)
+                return 0
+        except Exception:  # noqa: BLE001
+            pass
+        return self.u.DefWindowProcW(hwnd, msg, wp, lp)
+
+
+# ════════════════════════════════════════════════════════════════════
+#  圖形介面
+# ════════════════════════════════════════════════════════════════════
+BG = "#14161b"
+CARD = "#1e222a"
+CARD2 = "#262b35"
+LINE = "#323846"
+FG = "#e6e8eb"
+MUTED = "#8b93a1"
+RED = "#e2231a"        # ThinkPad 紅
+GREEN = "#3fb950"
+YELLOW = "#d29922"
+ORANGE = "#f0883e"
+HOT = "#f85149"
+BLUE = "#58a6ff"
+TEAL = "#39c5bb"
+
+
+def temp_color(t):
+    if t is None:
+        return MUTED
+    if t < 60:
+        return GREEN
+    if t < 75:
+        return YELLOW
+    if t < 85:
+        return ORANGE
+    return HOT
+
+
+def fmt_hours(h):
+    if h is None or h <= 0 or h > 99:
+        return None
+    m = int(round(h * 60))
+    return f"{m // 60} 小時 {m % 60:02d} 分" if m >= 60 else f"{m} 分"
+
+
+def pick_font(root):
+    fams = set(tkfont.families(root))
+    for f in ("Microsoft JhengHei UI", "Microsoft JhengHei", "Noto Sans CJK TC",
+              "Noto Sans TC", "PingFang TC", "WenQuanYi Zen Hei", "WenQuanYi Micro Hei",
+              "Segoe UI"):
+        if f in fams:
+            return f
+    return "TkDefaultFont"
+
+
+def pick_mono(root):
+    fams = set(tkfont.families(root))
+    for f in ("Cascadia Mono", "Consolas", "DejaVu Sans Mono", "WenQuanYi Zen Hei Mono"):
+        if f in fams:
+            return f
+    return "TkFixedFont"
+
+
+class Card(tk.Frame):
+    def __init__(self, parent, title, ui, mono=False):
+        super().__init__(parent, bg=CARD, highlightthickness=1, highlightbackground=LINE)
+        self.ui = ui
+        tk.Label(self, text=title, bg=CARD, fg=MUTED, font=(ui.font, 9),
+                 anchor="w").pack(fill="x", padx=12, pady=(9, 0))
+        if mono:
+            self.value = tk.Label(self, text="--", bg=CARD, fg=FG, font=(ui.mono, 10),
+                                  anchor="w", justify="left")
+            self.value.pack(fill="x", padx=12, pady=(4, 0))
+        else:
+            self.value = tk.Label(self, text="--", bg=CARD, fg=FG,
+                                  font=(ui.font, 22, "bold"), anchor="w")
+            self.value.pack(fill="x", padx=10)
+        self.sub = tk.Label(self, text="", bg=CARD, fg=MUTED, font=(ui.font, 9),
+                            anchor="w", justify="left")
+        self.sub.pack(fill="x", padx=12)
+        self.bar = tk.Canvas(self, height=ui.px(5), bg=CARD2, highlightthickness=0)
+        self.bar.pack(fill="x", padx=12, pady=(6, 10), side="bottom")
+        self._frac = None
+        self._color = FG
+        self.bar.bind("<Configure>", lambda e: self._draw_bar())
+
+    def set(self, value, sub="", color=FG, frac=None):
+        self.value.config(text=value, fg=color)
+        self.sub.config(text=sub)
+        self._frac, self._color = frac, color
+        self._draw_bar()
+
+    def _draw_bar(self):
+        self.bar.delete("all")
+        if self._frac is None:
+            return
+        w = self.bar.winfo_width()
+        f = max(0.0, min(1.0, self._frac))
+        if f > 0:
+            self.bar.create_rectangle(0, 0, int(w * f), self.ui.px(5), fill=self._color, width=0)
+
+
+class Chart(tk.Canvas):
+    SERIES = (("cpu_temp", "CPU 溫度 °C", ORANGE, 100),
+              ("cpu_usage", "CPU 使用率 %", BLUE, 100),
+              ("fan_rpm", "風扇 RPM", TEAL, None))
+
+    def __init__(self, parent, ui, length=180):
+        super().__init__(parent, bg=CARD, highlightthickness=1, highlightbackground=LINE,
+                         height=ui.px(130))
+        self.ui = ui
+        self.data = deque(maxlen=length)
+        self.rpm_max = 5000
+        self.bind("<Configure>", lambda e: self.redraw())
+
+    def push(self, snap, draw=True):
+        self.data.append(snap)
+        rpms = [s.get("fan_rpm") or 0 for s in self.data]
+        self.rpm_max = max(5000, max(rpms) * 1.1)
+        if draw:
+            self.redraw()
+
+    def redraw(self):
+        self.delete("all")
+        w, h = self.winfo_width(), self.winfo_height()
+        px = self.ui.px
+        left, right, top, bottom = px(10), px(10), px(26), px(10)
+        cw, ch = w - left - right, h - top - bottom
+        if cw <= 10 or ch <= 10:
+            return
+        for i in range(5):
+            y = top + ch * i / 4
+            self.create_line(left, y, left + cw, y, fill=LINE, dash=(2, 4))
+        x = left
+        for key, label, color, _ in self.SERIES:
+            self.create_rectangle(x, px(10), x + px(10), px(16), fill=color, width=0)
+            t = self.create_text(x + px(14), px(13), text=label, anchor="w", fill=MUTED,
+                                 font=(self.ui.font, 8))
+            x = self.bbox(t)[2] + px(16)
+        self.create_text(w - px(10), px(13), anchor="e", fill=MUTED,
+                         font=(self.ui.font, 8),
+                         text=f"最近 {self.data.maxlen} 筆 · RPM 刻度 0–{int(self.rpm_max)}")
+        n = self.data.maxlen
+        for key, _, color, scale in self.SERIES:
+            scale = scale or self.rpm_max
+            pts = []
+            for i, s in enumerate(self.data):
+                v = s.get(key)
+                if v is None:
+                    continue
+                xx = left + cw * (i + n - len(self.data)) / (n - 1)
+                yy = top + ch * (1 - max(0, min(1, v / scale)))
+                pts.extend((xx, yy))
+            if len(pts) >= 4:
+                self.create_line(*pts, fill=color, width=max(1, px(2)), smooth=True)
+
+
+class App:
+    def __init__(self, root, hw, monitor, controller, cfg, warn=None,
+                 tray=None, tray_events=None, start_minimized=False):
+        self.root, self.hw, self.monitor = root, hw, monitor
+        self.controller, self.cfg = controller, cfg
+        self.tray, self.tray_events = tray, tray_events
+        self.scale = max(1.0, root.winfo_fpixels("1i") / 96.0)
+        self.font = pick_font(root)
+        self.mono = pick_mono(root)
+        self._closing = False
+        self._hidden = False
+        self._tray_hint_shown = False
+        self._last_emergency = False
+
+        root.title(f"{APP_NAME} v{VERSION}")
+        root.configure(bg=BG)
+        root.geometry(f"{self.px(1160)}x{self.px(700)}")
+        root.minsize(self.px(980), self.px(640))
+        root.protocol("WM_DELETE_WINDOW", self.on_close)
+        root.protocol("WM_SAVE_YOURSELF", self.quit_app)   # 登出 / 關機
+        root.bind("<Unmap>", self.on_unmap)
+
+        self.build()
+        self.load_controls()
+        self.root.after(200, self.refresh)
+        if self.tray:
+            self.root.after(150, self.poll_tray)
+        if start_minimized:
+            self.root.after(100, lambda: self.minimize(quiet=True))
+        if warn:
+            self.root.after(500, lambda: messagebox.showwarning(APP_NAME, warn))
+
+    def px(self, v):
+        return int(round(v * getattr(self, "scale", 1.0)))
+
+    # ---------------- 版面 ----------------
+    def build(self):
+        r = self.root
+        hdr = tk.Frame(r, bg=BG)
+        hdr.pack(fill="x", padx=self.px(14), pady=(self.px(10), self.px(6)))
+        tk.Frame(hdr, bg=RED, width=self.px(6), height=self.px(22)).pack(side="left")
+        tk.Label(hdr, text=f" {APP_NAME}", bg=BG, fg=FG,
+                 font=(self.font, 14, "bold")).pack(side="left")
+        tk.Label(hdr, text=f"v{VERSION} · ThinkPad T430", bg=BG, fg=MUTED,
+                 font=(self.font, 9)).pack(side="left", padx=(self.px(8), 0), pady=(self.px(4), 0))
+        ok = self.hw.can_control
+        self._button(hdr, "最小化到系統匣" if self.tray else "最小化",
+                     self.minimize).pack(side="right")
+        self.badge = tk.Label(hdr, text=("● " if ok else "○ ") + self.hw.name, bg=BG,
+                              fg=GREEN if ok else YELLOW, font=(self.font, 9))
+        self.badge.pack(side="right", padx=(0, self.px(12)))
+
+        grid = tk.Frame(r, bg=BG)
+        grid.pack(fill="x", padx=self.px(10))
+        specs = [("cpu", "CPU 使用率", False), ("temp", "CPU 溫度", False),
+                 ("fan", "風扇", False), ("ec", "EC 溫度感測器 (°C)", True),
+                 ("bat", "電池電量", False), ("health", "電池健康度", False),
+                 ("btemp", "電池溫度", False), ("rate", "充放電速度", False)]
+        self.cards = {}
+        for i, (key, title, mono) in enumerate(specs):
+            c = Card(grid, title, self, mono=mono)
+            c.grid(row=i // 4, column=i % 4, sticky="nsew", padx=self.px(4), pady=self.px(4))
+            self.cards[key] = c
+        for col in range(4):
+            grid.columnconfigure(col, weight=1, uniform="c")
+
+        self.chart = Chart(r, self)
+        self.chart.pack(fill="x", padx=self.px(14), pady=(self.px(4), self.px(8)))
+
+        ctl = tk.Frame(r, bg=BG)
+        ctl.pack(fill="both", expand=True, padx=self.px(10))
+        self.build_mode_panel(ctl)
+        self.build_curve_panel(ctl)
+        self.build_safety_panel(ctl)
+        ctl.columnconfigure(0, weight=3, uniform="p")
+        ctl.columnconfigure(1, weight=4, uniform="p")
+        ctl.columnconfigure(2, weight=3, uniform="p")
+
+        self.statusbar = tk.Label(r, text="", bg=CARD2, fg=MUTED, anchor="w",
+                                  font=(self.font, 9), padx=self.px(12), pady=self.px(4))
+        self.statusbar.pack(fill="x", side="bottom")
+
+    def panel(self, parent, col, title):
+        f = tk.Frame(parent, bg=CARD, highlightthickness=1, highlightbackground=LINE)
+        f.grid(row=0, column=col, sticky="nsew", padx=self.px(4), pady=(0, self.px(8)))
+        tk.Label(f, text=title, bg=CARD, fg=FG, font=(self.font, 10, "bold"),
+                 anchor="w").pack(fill="x", padx=self.px(12), pady=(self.px(8), self.px(4)))
+        return f
+
+    def _radio(self, parent, text, value):
+        return tk.Radiobutton(parent, text=text, value=value, variable=self.mode_var,
+                              command=self.on_mode, bg=CARD, fg=FG, selectcolor=CARD2,
+                              activebackground=CARD, activeforeground=FG,
+                              font=(self.font, 10), anchor="w", highlightthickness=0,
+                              disabledforeground=MUTED)
+
+    def _button(self, parent, text, cmd, accent=False):
+        return tk.Button(parent, text=text, command=cmd, bg=RED if accent else CARD2,
+                         fg=FG, activebackground="#ff3b30" if accent else LINE,
+                         activeforeground=FG, relief="flat", bd=0,
+                         font=(self.font, 9), padx=self.px(10), pady=self.px(3),
+                         disabledforeground=MUTED, cursor="hand2")
+
+    def _spin(self, parent, lo, hi, width=4, cmd=None):
+        return tk.Spinbox(parent, from_=lo, to=hi, width=width, command=cmd,
+                          bg=CARD2, fg=FG, buttonbackground=CARD2, insertbackground=FG,
+                          relief="flat", highlightthickness=1, highlightbackground=LINE,
+                          highlightcolor=BLUE, font=(self.mono, 10), justify="center",
+                          disabledbackground=CARD, disabledforeground=MUTED)
+
+    def build_mode_panel(self, parent):
+        f = self.panel(parent, 0, "風扇模式")
+        self.mode_var = tk.StringVar()
+        self.mode_widgets = []
+        for text, val in (("BIOS 自動（原廠）", "bios"), ("智慧溫控曲線", "smart"),
+                          ("手動固定等級", "manual")):
+            rb = self._radio(f, text, val)
+            rb.pack(fill="x", padx=self.px(10))
+            self.mode_widgets.append(rb)
+        row = tk.Frame(f, bg=CARD)
+        row.pack(fill="x", padx=self.px(12), pady=(self.px(6), 0))
+        tk.Label(row, text="手動等級", bg=CARD, fg=MUTED, font=(self.font, 9)).pack(side="left")
+        self.manual_label = tk.Label(row, text="", bg=CARD, fg=FG, font=(self.font, 9, "bold"))
+        self.manual_label.pack(side="right")
+        self.manual_scale = tk.Scale(f, from_=0, to=8, orient="horizontal", showvalue=False,
+                                     resolution=1, command=self.on_manual, bg="#aab3c0",
+                                     troughcolor=CARD2, highlightthickness=0, bd=0,
+                                     activebackground=RED, sliderrelief="flat",
+                                     sliderlength=self.px(22), width=self.px(12))
+        self.manual_scale.pack(fill="x", padx=self.px(10))
+        ticks = tk.Frame(f, bg=CARD)
+        ticks.pack(fill="x", padx=self.px(12))
+        tk.Label(ticks, text="0 停止", bg=CARD, fg=MUTED, font=(self.font, 8)).pack(side="left")
+        tk.Label(ticks, text="8 全速", bg=CARD, fg=MUTED, font=(self.font, 8)).pack(side="right")
+        self.mode_widgets.append(self.manual_scale)
+
+    def build_curve_panel(self, parent):
+        f = self.panel(parent, 1, "智慧溫控曲線（溫度 ≥ 門檻 → 等級；8 = 全速）")
+        g = tk.Frame(f, bg=CARD)
+        g.pack(fill="x", padx=self.px(10))
+        tk.Label(g, text="溫度°C", bg=CARD, fg=MUTED, font=(self.font, 9)).grid(row=0, column=0, sticky="w")
+        tk.Label(g, text="等級", bg=CARD, fg=MUTED, font=(self.font, 9)).grid(row=1, column=0, sticky="w")
+        self.curve_t, self.curve_l = [], []
+        for i in range(8):
+            t = self._spin(g, 0, 110, width=3)
+            l = self._spin(g, 0, 8, width=3)
+            t.grid(row=0, column=i + 1, padx=self.px(2), pady=self.px(2))
+            l.grid(row=1, column=i + 1, padx=self.px(2), pady=self.px(2))
+            self.curve_t.append(t)
+            self.curve_l.append(l)
+        g.columnconfigure(0, weight=1)
+        btns = tk.Frame(f, bg=CARD)
+        btns.pack(fill="x", padx=self.px(10), pady=self.px(8))
+        self.apply_btn = self._button(btns, "套用曲線", self.on_apply_curve, accent=True)
+        self.apply_btn.pack(side="left")
+        self.reset_btn = self._button(btns, "還原預設", self.on_reset_curve)
+        self.reset_btn.pack(side="left", padx=self.px(6))
+        tk.Label(f, text="留空的欄位會被忽略。等級越高越快；等級 0 = 風扇停止。",
+                 bg=CARD, fg=MUTED, font=(self.font, 8), anchor="w",
+                 justify="left").pack(fill="x", padx=self.px(12))
+        self.mode_widgets += self.curve_t + self.curve_l + [self.apply_btn, self.reset_btn]
+
+    def build_safety_panel(self, parent):
+        f = self.panel(parent, 2, "安全與設定")
+        rows = (("過熱保護（強制全速）°C", "critical_temp", 60, 100),
+                ("降速遲滯 °C", "hysteresis", 0, 15))
+        self.opt_spins = {}
+        for text, key, lo, hi in rows:
+            row = tk.Frame(f, bg=CARD)
+            row.pack(fill="x", padx=self.px(12), pady=self.px(2))
+            tk.Label(row, text=text, bg=CARD, fg=FG, font=(self.font, 9)).pack(side="left")
+            sp = self._spin(row, lo, hi, cmd=lambda k=key: self.on_option(k))
+            sp.bind("<Return>", lambda e, k=key: self.on_option(k))
+            sp.bind("<FocusOut>", lambda e, k=key: self.on_option(k))
+            sp.pack(side="right")
+            self.opt_spins[key] = sp
+            self.mode_widgets.append(sp)
+        self.tray_vars = {}
+        for text, key in (("最小化時縮到系統匣", "minimize_to_tray"),
+                          ("按 X 關閉時縮到系統匣（不結束）", "close_to_tray"),
+                          ("啟動時最小化", "start_minimized")):
+            var = tk.BooleanVar(value=self.cfg[key])
+            cb = tk.Checkbutton(f, text=text, variable=var,
+                                command=lambda k=key, v=var: self.on_tray_option(k, v),
+                                bg=CARD, fg=FG, selectcolor=CARD2, activebackground=CARD,
+                                activeforeground=FG, font=(self.font, 9), anchor="w",
+                                highlightthickness=0, disabledforeground=MUTED, pady=0)
+            cb.pack(fill="x", padx=self.px(8))
+            if not self.tray and key != "start_minimized":
+                cb.config(state="disabled")
+            self.tray_vars[key] = var
+        b = self._button(f, "立即交回 BIOS 控制", lambda: self.set_mode("bios"))
+        b.pack(anchor="w", padx=self.px(12), pady=self.px(8))
+        self.mode_widgets.append(b)
+
+    # ---------------- 控制項 ----------------
+    def load_controls(self):
+        self.mode_var.set(self.cfg["mode"])
+        self.manual_scale.set(self.cfg["manual_level"])
+        self.manual_label.config(text=level_text(self.cfg["manual_level"]))
+        self.fill_curve(self.cfg["curve"])
+        for key, sp in self.opt_spins.items():
+            sp.delete(0, "end")
+            sp.insert(0, str(self.cfg[key]))
+        if not self.hw.can_control:
+            for w in self.mode_widgets:
+                w.config(state="disabled")
+
+    def fill_curve(self, curve):
+        for i in range(8):
+            for box, val in ((self.curve_t[i], curve[i][0] if i < len(curve) else ""),
+                             (self.curve_l[i], curve[i][1] if i < len(curve) else "")):
+                box.delete(0, "end")
+                box.insert(0, str(val))
+
+    def set_mode(self, mode):
+        self.mode_var.set(mode)
+        self.on_mode()
+
+    def on_mode(self):
+        mode = self.mode_var.get()
+        if mode == "manual" and self.cfg["manual_level"] == 0:
+            if not messagebox.askyesno(APP_NAME, "手動等級目前為 0（風扇停止），確定嗎？\n"
+                                                  "（過熱保護仍會生效）"):
+                self.mode_var.set(self.cfg["mode"])
+                return
+        self.controller.set_mode(mode)
+        save_config(self.cfg)
+
+    def on_manual(self, val):
+        level = int(float(val))
+        self.manual_label.config(text=level_text(level))
+        if level == self.cfg["manual_level"]:
+            return   # 值未改變（含啟動時初始化）不切換模式
+        self.controller.set_manual(level)
+        if self.mode_var.get() != "manual":
+            self.mode_var.set("manual")
+            self.controller.set_mode("manual")
+        save_config(self.cfg)
+
+    def on_apply_curve(self):
+        pts = []
+        for t, l in zip(self.curve_t, self.curve_l):
+            ts, ls = t.get().strip(), l.get().strip()
+            if not ts and not ls:
+                continue
+            try:
+                pts.append([int(ts), int(ls)])
+            except ValueError:
+                messagebox.showerror(APP_NAME, f"無效的數值：{ts!r}, {ls!r}")
+                return
+        try:
+            curve = validate_curve(pts)
+        except ValueError as e:
+            messagebox.showerror(APP_NAME, f"曲線設定錯誤：{e}")
+            return
+        self.controller.set_curve(curve)
+        self.fill_curve(curve)
+        self.set_mode("smart")
+        self.flash("已套用智慧曲線")
+
+    def on_reset_curve(self):
+        self.fill_curve(DEFAULT_CONFIG["curve"])
+
+    def on_option(self, key):
+        sp = self.opt_spins[key]
+        lo, hi = (60, 100) if key == "critical_temp" else (0, 15)
+        try:
+            v = int(sp.get())
+        except ValueError:
+            v = self.cfg[key]
+        v = max(lo, min(hi, v))
+        sp.delete(0, "end")
+        sp.insert(0, str(v))
+        if v != self.cfg[key]:
+            self.controller.set_option(key, v)
+            save_config(self.cfg)
+
+    def on_tray_option(self, key, var):
+        self.cfg[key] = bool(var.get())
+        save_config(self.cfg)
+
+    def flash(self, text):
+        self._flash = (text, time.monotonic() + 3)
+
+    # ---------------- 最小化 / 系統匣 ----------------
+    def minimize(self, quiet=False):
+        if self.tray:
+            self.hide_to_tray(quiet)
+        else:
+            self.root.iconify()
+
+    def hide_to_tray(self, quiet=False):
+        self.root.withdraw()
+        self._hidden = True
+        if not quiet and not self._tray_hint_shown:
+            self._tray_hint_shown = True
+            self.tray.balloon(APP_NAME, "程式仍在背景執行並控制風扇。\n"
+                                        "點一下系統匣圖示可還原，右鍵可切換模式或結束。")
+
+    def show_window(self):
+        self._hidden = False
+        self.root.deiconify()
+        self.root.state("normal")
+        self.root.lift()
+        self.root.attributes("-topmost", True)
+        self.root.after(50, lambda: self.root.attributes("-topmost", False))
+        self.root.focus_force()
+        if self.monitor.get():
+            self.refresh_view(self.monitor.get())
+
+    def on_unmap(self, event):
+        # 使用者按了視窗的「最小化」→ 改成縮到系統匣
+        if event.widget is self.root and self.tray and self.cfg["minimize_to_tray"]:
+            self.root.after(10, self._check_iconic)
+
+    def _check_iconic(self):
+        if not self._closing and self.root.state() == "iconic":
+            self.hide_to_tray()
+
+    def poll_tray(self):
+        if self._closing:
+            return
+        try:
+            while True:
+                ev = self.tray_events.get_nowait()
+                if ev[0] == "show":
+                    self.show_window()
+                elif ev[0] == "mode":
+                    self.set_mode(ev[1])
+                elif ev[0] == "exit":
+                    self.quit_app()
+                    return
+        except queue.Empty:
+            pass
+        self.root.after(150, self.poll_tray)
+
+    def update_tray(self, s):
+        if not self.tray:
+            return
+        t = s.get("cpu_temp")
+        u, rpm = s.get("cpu_usage"), s.get("fan_rpm")
+        mode = {"bios": "BIOS 自動", "smart": "智慧曲線", "manual": "手動"}[self.cfg["mode"]]
+        tip = [APP_NAME,
+               f"CPU {'--' if t is None else t}°C · {'--' if u is None else f'{u:.0f}'}%",
+               f"風扇 {'--' if rpm is None else rpm} RPM · {mode}"]
+        bats = s.get("batteries") or []
+        if bats and bats[0]["capacity"] is not None and bats[0]["full"]:
+            b = bats[0]
+            line = f"電池 {min(100, b['capacity'] * 100 / b['full']):.0f}%"
+            if b["rate"] is not None:
+                line += f" · {b['rate'] / 1000:+.1f} W"
+            tip.append(line)
+        self.tray.update("--" if t is None else str(t), temp_color(t), "\n".join(tip))
+        self.tray.set_menu_state(self.cfg["mode"], self.hw.can_control)
+        emerg = bool(s.get("emergency"))
+        if emerg and not self._last_emergency:
+            self.tray.balloon("⚠ 過熱保護", f"CPU 溫度 {t}°C，風扇已強制全速。", warn=True)
+        self._last_emergency = emerg
+
+    # ---------------- 更新畫面 ----------------
+    def refresh(self):
+        if self._closing:
+            return
+        s = self.monitor.get()
+        if s and s.get("time") != getattr(self, "_last_time", None):
+            self._last_time = s.get("time")
+            self.chart.push(s, draw=False)   # 由 refresh_view 重繪；縮到系統匣時不重繪
+            if not self._hidden:
+                self.refresh_view(s)
+            self.update_tray(s)
+        self.root.after(int(self.cfg["poll_interval"] * 1000), self.refresh)
+
+    def refresh_view(self, s):
+        self.update_cards(s)
+        self.chart.redraw()
+        msg = s.get("error") or s.get("status") or ""
+        fl = getattr(self, "_flash", None)
+        if fl and time.monotonic() < fl[1]:
+            msg = fl[0]
+        if not self.hw.can_control:
+            msg = getattr(self.hw, "reason", "") or msg
+        self.statusbar.config(text=msg, fg=HOT if msg.startswith("⚠") else MUTED)
+
+    def update_cards(self, s):
+        c = self.cards
+        u = s.get("cpu_usage")
+        c["cpu"].set("--" if u is None else f"{u:.0f}%", "總使用率（所有核心）",
+                     BLUE, None if u is None else u / 100)
+
+        t = s.get("cpu_temp")
+        src = "EC 0x78" if self.hw.can_control else "ACPI 熱區（WMI）"
+        c["temp"].set("--" if t is None else f"{t}°C",
+                      f"來源：{src}" + (" · 過熱保護中" if s.get("emergency") else ""),
+                      temp_color(t), None if t is None else t / 100)
+
+        rpm, reg = s.get("fan_rpm"), s.get("fan_reg")
+        if self.hw.can_control:
+            tgt = s.get("target")
+            sub = f"EC 狀態：{describe_fan_reg(reg)}"
+            if tgt is not None:
+                sub += f" · 目標：{level_text(tgt)}"
+            c["fan"].set("--" if rpm is None else f"{rpm} RPM", sub, TEAL,
+                         None if rpm is None else rpm / self.chart.rpm_max)
+        else:
+            c["fan"].set("--", "需要 EC 驅動才能讀取", MUTED)
+
+        temps = s.get("ec_temps") or [None] * 8
+        lines = []
+        for i in range(0, 8, 4):
+            lines.append("  ".join(
+                f"{TEMP_REGS[j]:02X}:{'--' if temps[j] is None else f'{temps[j]:>2}'}"
+                for j in range(i, i + 4)))
+        hot = [x for x in temps if x is not None]
+        c["ec"].set("\n".join(lines), "0x78 = CPU；其他依機型而定",
+                    FG if hot else MUTED, None if not hot else max(hot) / 100)
+        c["ec"].value.config(fg=FG)
+
+        bats = s.get("batteries") or []
+        if not bats:
+            for k in ("bat", "health", "rate"):
+                c[k].set("--", "未偵測到電池", MUTED)
+            bt = s.get("bat_ec_temp")
+            c["btemp"].set("--" if bt is None else f"{bt}°C", "", temp_color(bt))
+            return
+        b = bats[0]
+        extra = f"（共 {len(bats)} 顆，顯示第 1 顆）" if len(bats) > 1 else ""
+        full, cap, rate, state = b["full"], b["capacity"], b["rate"], b["state"]
+        pct = None
+        if cap is not None and full:
+            pct = max(0.0, min(100.0, cap * 100.0 / full))
+        if state & BATTERY_CHARGING:
+            st = "充電中"
+        elif state & BATTERY_DISCHARGING:
+            st = "放電中（電池供電）"
+        elif state & BATTERY_POWER_ON_LINE:
+            st = "AC 電源 · 未充電"
+        else:
+            st = "閒置"
+        eta = None
+        if rate and cap is not None and not b["relative"]:
+            if rate < 0:
+                eta = fmt_hours(cap / -rate)
+                eta = f"剩餘約 {eta}" if eta else None
+            elif rate > 0 and full:
+                eta = fmt_hours(max(0, full - cap) / rate)
+                eta = f"充滿約 {eta}" if eta else None
+        sub = st + (f"\n{eta}" if eta else "")
+        if cap is not None and not b["relative"]:
+            sub += f"\n{cap / 1000:.1f} / {full / 1000:.1f} Wh"
+        pc = GREEN if pct is None or pct > 30 else (YELLOW if pct > 15 else HOT)
+        c["bat"].set("--" if pct is None else f"{pct:.0f}%", sub + extra, pc,
+                     None if pct is None else pct / 100)
+
+        if b["designed"] and not b["relative"]:
+            h = b["full"] * 100.0 / b["designed"]
+            hc = GREEN if h >= 80 else (YELLOW if h >= 60 else HOT)
+            sub = f"滿充 {b['full'] / 1000:.1f} Wh / 設計 {b['designed'] / 1000:.1f} Wh"
+            sub += f"\n循環 {b['cycles']} 次" if b["cycles"] else "\n循環次數：不支援"
+            name = " ".join(x for x in (b.get("maker"), b.get("name"), b.get("chem")) if x)
+            if name:
+                sub += f" · {name}"
+            c["health"].set(f"{h:.0f}%", sub, hc, h / 100)
+        else:
+            c["health"].set("--", "電池未回報容量資訊", MUTED)
+
+        bt, src = b.get("temp"), "Windows 電池驅動"
+        if bt is None:
+            bt, src = s.get("bat_ec_temp"), f"EC 0x{self.cfg['battery_temp_ec_reg']:02X}"
+        if bt is None:
+            c["btemp"].set("--", "此電池/驅動未提供溫度\n（可在設定檔指定 EC 感測器）", MUTED)
+        else:
+            bt = round(bt)
+            c["btemp"].set(f"{bt}°C", f"來源：{src}", temp_color(bt + 15),
+                           bt / 60)
+
+        v = b.get("voltage")
+        if rate is None:
+            c["rate"].set("--", "驅動未回報充放電速率", MUTED)
+        else:
+            w = rate / 1000.0
+            amps = f" · {abs(rate) / v:.2f} A" if v else ""
+            volt = f"{v / 1000:.2f} V" if v else "電壓未知"
+            kind = "充電" if w > 0.05 else ("放電" if w < -0.05 else "無電流")
+            col = GREEN if w > 0.05 else (ORANGE if w < -0.05 else MUTED)
+            c["rate"].set(f"{w:+.1f} W", f"{kind} · {volt}{amps}", col, min(1, abs(w) / 65))
+
+    # ---------------- 結束 ----------------
+    def on_close(self):
+        if self.tray and self.cfg["close_to_tray"]:
+            self.hide_to_tray()
+        else:
+            self.quit_app()
+
+    def quit_app(self):
+        if self._closing:
+            return
+        self._closing = True
+        shutdown(self.monitor, self.controller, self.hw)
+        if self.tray:
+            self.tray.stop()
+        self.root.destroy()
+
+
+_shutdown_done = False
+
+
+def shutdown(monitor, controller, hw):
+    global _shutdown_done
+    if _shutdown_done:
+        return
+    _shutdown_done = True
+    if monitor:
+        monitor.stop_event.set()
+        if monitor.is_alive():
+            monitor.join(timeout=3)
+    if controller:
+        controller.restore_bios()
+    if hw:
+        hw.close()
+
+
+# ════════════════════════════════════════════════════════════════════
+#  主程式
+# ════════════════════════════════════════════════════════════════════
+def main():
+    demo = "--demo" in sys.argv or not IS_WIN
+    warn = None
+
+    if IS_WIN:
+        try:   # 高 DPI 清晰顯示
+            ctypes.windll.shcore.SetProcessDpiAwareness(1)
+        except Exception:  # noqa: BLE001
+            pass
+
+    if IS_WIN and not demo and not is_admin() and "--no-elevate" not in sys.argv:
+        if relaunch_as_admin():
+            return
+        warn = "未取得系統管理員權限，風扇控制已停用，只能監控。"
+
+    cfg = load_config()
+
+    if demo:
+        hw = DemoHardware()
+        cpu = DemoCpu(hw)
+        battery = DemoBattery()
+    else:
+        try:
+            if not is_admin():
+                raise PortIOError("未以系統管理員身分執行")
+            hw = ECHardware(PortIO())
+        except (PortIOError, ECError, OSError) as e:
+            reason = str(e).replace("\n", "；")
+            hw = MonitorOnlyHardware(f"風扇控制停用：{reason}")
+            warn = warn or ("無法存取 ThinkPad EC，風扇控制已停用，只提供監控。\n\n"
+                            f"原因：\n{e}\n\n"
+                            "請把 inpoutx64.dll 放在程式同一個資料夾，"
+                            "並以系統管理員身分執行（詳見 README）。")
+        cpu = CpuUsage()
+        try:
+            battery = WinBatteryReader()
+        except OSError:
+            battery = None
+
+    controller = FanController(hw, cfg)
+    monitor = Monitor(hw, cpu, battery, controller, cfg)
+    atexit.register(shutdown, monitor, controller, hw)
+
+    tray_events = queue.Queue()
+    tray = None
+    if IS_WIN:
+        t = TrayIcon(tray_events)
+        if t.start_and_wait():
+            tray = t
+            atexit.register(t.stop)
+
+    root = tk.Tk()
+    start_min = cfg["start_minimized"] or "--minimized" in sys.argv
+    App(root, hw, monitor, controller, cfg, warn, tray, tray_events, start_min)
+    monitor.start()
+    try:
+        root.mainloop()
+    finally:
+        shutdown(monitor, controller, hw)
+        if tray:
+            tray.stop()
+
+
+if __name__ == "__main__":
+    main()
