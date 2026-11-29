@@ -40,7 +40,7 @@ Lenovo ThinkPad 的風扇控制與系統監控程式（Windows 10 / 11，圖形�
 | 監控 | 電池電量、剩餘／充滿時間、容量 Wh | Windows 電池驅動 IOCTL |
 | 監控 | 電池健康度（滿充 ÷ 設計容量）、循環次數 | Windows 電池驅動 IOCTL |
 | 監控 | 充放電速度（W）、電壓（V）、電流（A） | Windows 電池驅動 IOCTL |
-| 監控 | 電池溫度 | 電池驅動（若支援），否則用 EC 感測器 `0x7C` |
+| 監控 | 電池溫度、循環次數 | ThinkPad EC 電池資料頁（頁 1：`0xA8` 溫度、`0xA4` 循環次數），或 Windows 電池驅動（若支援） |
 | 圖表 | CPU 溫度、使用率、風扇轉速歷史曲線 | — |
 
 最小化／系統匣：
@@ -107,18 +107,20 @@ Lenovo ThinkPad 的風扇控制與系統監控程式（Windows 10 / 11，圖形�
   "minimize_to_tray": true,
   "close_to_tray": false,
   "start_minimized": false,
-  "force_ec": false
+  "force_ec": false,
+  "battery_ec_page": true
 }
 ```
 
 - `poll_interval`：更新間隔（0.5–5 秒）。
 - `battery_temp_ec_reg`：Windows 電池驅動不提供溫度時，用哪一個 EC 感測器當作電池溫度（十進位，`124` = `0x7C`）。各機型的感測器對應沒有官方文件，請對照「EC 溫度感測器」卡片確認。
 - `force_ec`：非 ThinkPad 也強制啟用 EC 存取與風扇控制（風險自負）。
+- `battery_ec_page`：是否從 EC 電池資料頁讀取電池溫度與循環次數（只在 ThinkPad 上生效）。
 - 從 v1.1 升級時，舊的 `t430fan_config.json` 會被自動讀取。
 
 ## 已知限制
 
-- **電池溫度**：ThinkPad 的 Windows ACPI 電池驅動通常不提供溫度，這時會改讀 EC 感測器 `0x7C`（多數 ThinkPad 為主電池感測器）。如果該值不存在，會顯示「--」。
+- **電池溫度**：ThinkPad 的 Windows 電池驅動通常不提供溫度，所以程式每 10 秒會切換到 EC 的電池資料頁 1（選頁暫存器 `0x81`）讀取溫度與循環次數，讀完立即還原頁碼。這個方法與 Lenovo 電源管理驅動讀的是同一份資料，已在 ThinkPad T430 上與 Lenovo 軟體比對確認；其他 ThinkPad 機型應相同，若數值不對請用下方的診斷回報，或在設定檔設 `"battery_ec_page": false` 關閉。
   - **電池溫度診斷**：點主視窗的「電池溫度」卡片，程式會讀取所有可能的來源（Windows 電池驅動、EC 感測器、WMI 與 Lenovo 命名空間、Lenovo 相關服務與裝置，全部唯讀），產生報告並存成 `battery_diag.txt`。把報告提供給開發者，就能加入你機型的電池溫度讀取方式。
 - **EC 存取競爭**：Windows 的 ACPI 驅動也會使用同一組 EC port。程式有等待閒置、逾時重試，而且只在需要時才寫入風扇暫存器，但無法和系統驅動完全互斥（TPFanControl 等同類工具也一樣）。偶爾出現的異常讀數會被過濾。
 - 不要同時執行 TPFanControl、Lenovo 的風扇工具或其他會寫入 EC 的程式。

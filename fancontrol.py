@@ -43,7 +43,7 @@ from tkinter import font as tkfont
 from tkinter import messagebox
 
 APP_NAME = "FanControl"
-VERSION = "1.5.1"   # 發佈新版請用 release.py 更新
+VERSION = "1.6.0"   # 發佈新版請用 release.py 更新
 IS_WIN = sys.platform == "win32"
 IS_64 = ctypes.sizeof(ctypes.c_void_p) == 8
 
@@ -109,6 +109,7 @@ DEFAULT_CONFIG = {
     "close_to_tray": False,      # 按視窗 X 時縮到系統匣（不結束程式）
     "start_minimized": False,    # 啟動時直接最小化
     "force_ec": False,           # 非 ThinkPad 也強制啟用 EC（風險自負）
+    "battery_ec_page": True,     # 從 ThinkPad EC 電池資料頁讀取電池溫度與循環次數
 }
 
 
@@ -142,7 +143,8 @@ def load_config():
     cfg["critical_temp"] = int(min(100, max(60, int(cfg["critical_temp"]))))
     cfg["poll_interval"] = float(min(5.0, max(0.5, float(cfg["poll_interval"]))))
     cfg["battery_temp_ec_reg"] = int(cfg["battery_temp_ec_reg"]) & 0xFF
-    for k in ("minimize_to_tray", "close_to_tray", "start_minimized", "force_ec"):
+    for k in ("minimize_to_tray", "close_to_tray", "start_minimized", "force_ec",
+              "battery_ec_page"):
         cfg[k] = bool(cfg[k])
     return cfg
 
@@ -310,6 +312,9 @@ EC_RD, EC_WR = 0x80, 0x81
 
 FAN_REG = 0x2F
 BAT_PAGE_REG = 0x81          # ThinkPad EC 電池資料頁選擇（ACPI 中的 HIID）
+# 電池資料頁 1（主電池）：0xA4 = 循環次數，0xA8 = 溫度（0.1 K，Smart Battery 格式）
+# 已在 ThinkPad T430 上與 Lenovo 軟體顯示的溫度比對確認
+BAT_INFO_PAGE, BAT_CYCLES_OFF, BAT_TEMP_OFF = 0x01, 0xA4, 0xA8
 FAN_RPM_LO, FAN_RPM_HI = 0x84, 0x85
 FAN_AUTO, FAN_FULL = 0x80, 0x40
 TEMP_REGS = list(range(0x78, 0x80))
@@ -412,6 +417,7 @@ class ECHardware:
         self.io = io
         self.ec = EmbeddedController(io)
         self.name = f"EC 已連線（{io.backend}）"
+        self.battery_pages = True     # main() 會依機型（是否為 ThinkPad）設定
         self.ec.read(FAN_REG)   # 連線測試
 
     def read_temps(self):
@@ -444,6 +450,28 @@ class ECHardware:
 
     def write_fan(self, raw):
         self.ec.write(FAN_REG, raw)
+
+    def read_battery_ec(self):
+        """從 EC 電池資料頁 1 讀取主電池的溫度與循環次數；完成後還原原本的頁碼。"""
+        if not self.battery_pages:
+            return None
+        with self.ec.lock:
+            orig = self.ec.read(BAT_PAGE_REG)
+            try:
+                for _ in range(3):
+                    self.ec.write(BAT_PAGE_REG, BAT_INFO_PAGE)
+                    time.sleep(0.005)
+                    t = self.ec.read(BAT_TEMP_OFF) | self.ec.read(BAT_TEMP_OFF + 1) << 8
+                    cyc = self.ec.read(BAT_CYCLES_OFF) | self.ec.read(BAT_CYCLES_OFF + 1) << 8
+                    if self.ec.read(BAT_PAGE_REG) == BAT_INFO_PAGE:   # 讀取期間頁碼沒被系統換掉
+                        break
+                else:
+                    return None
+            finally:
+                if orig != BAT_INFO_PAGE:
+                    self.ec.write(BAT_PAGE_REG, orig)
+        temp = t / 10.0 - 273.15 if 2530 <= t <= 3530 else None      # -20 ~ 80 °C
+        return {"temp": temp, "cycles": cyc if 0 < cyc < 5000 else None}
 
     def scan_battery_pages(self, pages=range(0x10)):
         """實驗性：切換 ThinkPad EC 電池資料頁（0x81 = HIID）並讀取 0xA0–0xAF。
@@ -574,6 +602,9 @@ class DemoHardware:
 
     def write_fan(self, raw):
         self.reg = raw
+
+    def read_battery_ec(self):
+        return {"temp": 31.5 + 4 * self.load(), "cycles": 312}
 
     def scan_battery_pages(self, pages=range(0x10)):
         def words(*ws):
@@ -1209,6 +1240,15 @@ class Monitor(threading.Thread):
         ecreg = self.cfg["battery_temp_ec_reg"]
         snap["bat_ec_temp"] = (temps[ecreg - 0x78] if 0x78 <= ecreg <= 0x7F
                                else self.hw.read_reg(ecreg))
+        now = time.monotonic()
+        if (self.cfg["battery_ec_page"] and hasattr(self.hw, "read_battery_ec")
+                and now - getattr(self, "_bat_ec_t", -99) >= 10):
+            self._bat_ec_t = now
+            try:
+                self._bat_ec = self.hw.read_battery_ec()
+            except ECError:
+                self._bat_ec = None
+        snap["bat_ec"] = getattr(self, "_bat_ec", None) if self.cfg["battery_ec_page"] else None
         self.controller.step(snap["cpu_temp"], reg)
         snap["target"] = self.controller.target
         snap["status"] = self.controller.status
@@ -2134,6 +2174,9 @@ class App:
             line = f"電池 {min(100, b['capacity'] * 100 / b['full']):.0f}%"
             if b["rate"] is not None:
                 line += f" · {b['rate'] / 1000:+.1f} W"
+            bt = b.get("temp") or (s.get("bat_ec") or {}).get("temp")
+            if bt is not None:
+                line += f" · {bt:.1f}°C"
             tip.append(line)
         self.tray.update("--" if t is None else str(t), temp_color(t), "\n".join(tip))
         self.tray.set_menu_state(self.cfg["mode"], self.hw.can_control)
@@ -2240,7 +2283,13 @@ class App:
             h = b["full"] * 100.0 / b["designed"]
             hc = GREEN if h >= 80 else (YELLOW if h >= 60 else HOT)
             sub = f"滿充 {b['full'] / 1000:.1f} Wh / 設計 {b['designed'] / 1000:.1f} Wh"
-            sub += f"\n循環 {b['cycles']} 次" if b["cycles"] else "\n循環次數：不支援"
+            ec_cyc = (s.get("bat_ec") or {}).get("cycles")
+            if b["cycles"]:
+                sub += f"\n循環 {b['cycles']} 次"
+            elif ec_cyc:
+                sub += f"\n循環 {ec_cyc} 次（EC）"
+            else:
+                sub += "\n循環次數：不支援"
             name = " ".join(x for x in (b.get("maker"), b.get("name"), b.get("chem")) if x)
             if name:
                 sub += f" · {name}"
@@ -2250,13 +2299,14 @@ class App:
 
         bt, src = b.get("temp"), "Windows 電池驅動"
         if bt is None:
+            bt, src = (s.get("bat_ec") or {}).get("temp"), "EC 電池資料（每 10 秒）"
+        if bt is None:
             bt, src = s.get("bat_ec_temp"), f"EC 0x{self.cfg['battery_temp_ec_reg']:02X}"
         if bt is None:
             c["btemp"].set("--", "此電池/驅動未提供溫度\n▶ 點此執行電池溫度診斷", MUTED)
         else:
-            bt = round(bt)
-            c["btemp"].set(f"{bt}°C", f"來源：{src}\n點此執行電池溫度診斷", temp_color(bt + 15),
-                           bt / 60)
+            c["btemp"].set(f"{bt:.1f}°C", f"來源：{src}\n點此執行電池溫度診斷",
+                           temp_color(bt + 15), bt / 60)
 
         v = b.get("voltage")
         if rate is None:
@@ -2457,6 +2507,7 @@ def main():
             if not is_admin():
                 raise PortIOError("未以系統管理員身分執行")
             hw = ECHardware(PortIO())
+            hw.battery_pages = thinkpad       # 電池資料頁只在 ThinkPad 上使用
         except UnsupportedModel:
             hw = MonitorOnlyHardware(f"風扇控制停用：{model} 不是 ThinkPad，EC 配置不同")
             warn = warn or (f"偵測到的機型：{model}\n\n"
