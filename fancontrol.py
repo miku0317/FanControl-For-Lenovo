@@ -43,7 +43,7 @@ from tkinter import font as tkfont
 from tkinter import messagebox
 
 APP_NAME = "FanControl"
-VERSION = "1.5.0"   # 發佈新版請用 release.py 更新
+VERSION = "1.5.1"   # 發佈新版請用 release.py 更新
 IS_WIN = sys.platform == "win32"
 IS_64 = ctypes.sizeof(ctypes.c_void_p) == 8
 
@@ -309,6 +309,7 @@ EC_OBF, EC_IBF = 0x01, 0x02
 EC_RD, EC_WR = 0x80, 0x81
 
 FAN_REG = 0x2F
+BAT_PAGE_REG = 0x81          # ThinkPad EC 電池資料頁選擇（ACPI 中的 HIID）
 FAN_RPM_LO, FAN_RPM_HI = 0x84, 0x85
 FAN_AUTO, FAN_FULL = 0x80, 0x40
 TEMP_REGS = list(range(0x78, 0x80))
@@ -322,7 +323,7 @@ class ECError(Exception):
 class EmbeddedController:
     def __init__(self, io):
         self.io = io
-        self.lock = threading.Lock()
+        self.lock = threading.RLock()   # 可重入：電池資料頁掃描需要連續持有
 
     def _wait(self, mask, want, timeout=0.05):
         end = time.perf_counter() + timeout
@@ -444,6 +445,26 @@ class ECHardware:
     def write_fan(self, raw):
         self.ec.write(FAN_REG, raw)
 
+    def scan_battery_pages(self, pages=range(0x10)):
+        """實驗性：切換 ThinkPad EC 電池資料頁（0x81 = HIID）並讀取 0xA0–0xAF。
+        整個過程持有 EC 鎖；每頁讀完會確認頁碼沒被系統改掉，結束後還原原本的頁碼。"""
+        result = {}
+        with self.ec.lock:
+            orig = self.ec.read(BAT_PAGE_REG)
+            try:
+                for p in pages:
+                    result[p] = None
+                    for _ in range(3):
+                        self.ec.write(BAT_PAGE_REG, p)
+                        time.sleep(0.01)
+                        data = [self.ec.read(a) for a in range(0xA0, 0xB0)]
+                        if self.ec.read(BAT_PAGE_REG) == p:
+                            result[p] = data
+                            break
+            finally:
+                self.ec.write(BAT_PAGE_REG, orig)
+        return orig, result
+
     def read_raw(self, addrs):
         """診斷用：唯讀讀取 EC 位址的原始值。"""
         out = {}
@@ -553,6 +574,15 @@ class DemoHardware:
 
     def write_fan(self, raw):
         self.reg = raw
+
+    def scan_battery_pages(self, pages=range(0x10)):
+        def words(*ws):
+            return [x for w in ws for x in (w & 0xFF, w >> 8)]
+        fake = {0: words(3828, 5332, 0xFFFF, 71, 1784, 11847, 120, 0x00C0),
+                1: words(0x6000, 0x4321, 0, 0, 0, 0, 0, 0),
+                2: words(4752, 10800, 0x0210, 0x3100, 0x40A5, 15781, 0, 0),
+                3: words(3101, 0, 37, 0, 0, 0, 0, 0)}
+        return 0x00, {p: fake.get(p, [0] * 16) for p in pages}
 
     def read_raw(self, addrs):
         temps = self.read_temps()
@@ -968,6 +998,40 @@ def run_battery_diag(hw, battery, cfg):
     out.append("")
     out.append("請把這份報告（或 battery_diag.txt）提供給開發者，以便加入你機型的電池溫度讀取方式。")
     return "\n".join(out)
+
+
+def analyze_battery_pages(orig, pages, ref):
+    """把電池資料頁掃描結果整理成文字；標出像溫度的值，以及和 Windows 已知數值相符的欄位。"""
+    lines = [f"掃描前頁碼 0x81 = {'??' if orig is None else f'0x{orig:02X}'}（掃描後已還原）",
+             "參考值（Windows）：" + ", ".join(f"{k}={v}" for k, v in ref.items() if v), ""]
+    candidates = []
+    for p in sorted(pages):
+        data = pages[p]
+        if data is None:
+            lines.append(f"頁 {p:02X}：讀取不穩定（頁碼被系統改掉）")
+            continue
+        lines.append(f"頁 {p:02X}：" + " ".join(f"{b:02X}" for b in data))
+        for i in range(0, 16, 2):
+            w = data[i] | data[i + 1] << 8
+            off = 0xA0 + i
+            if 2880 <= w <= 3330:
+                c = w / 10 - 273.15
+                lines.append(f"      ★ 0x{off:02X} = {w} → {c:.1f}°C（0.1 K）")
+                candidates.append(f"頁 {p:02X} 位址 0x{off:02X}：{c:.1f}°C（0.1 K 字組）")
+            for name, val in ref.items():
+                if not val:
+                    continue
+                for mul in (1, 10):
+                    if abs(w * mul - val) <= max(3 * mul, val * 0.02):
+                        lines.append(f"        0x{off:02X} = {w}{' ×10' if mul == 10 else ''} ≈ {name}")
+                        break
+        for i, b in enumerate(data):
+            if i % 2 == 0 and 15 <= b <= 60 and data[i + 1] == 0:   # 小數值字組，可能是 °C
+                candidates.append(f"頁 {p:02X} 位址 0x{0xA0 + i:02X}：{b}°C？（位元組）")
+    lines.append("")
+    lines.append("可能的電池溫度（請和 Lenovo 軟體顯示的溫度比對）：")
+    lines += ["  " + c for c in candidates] or ["  （沒有找到）"]
+    return lines
 
 
 def save_diag_report(text):
@@ -2239,6 +2303,10 @@ class App:
         copy_btn = self._button(bar, "複製報告", lambda: self._copy_text(report["text"], status))
         copy_btn.pack(side="right", padx=self.px(6))
         copy_btn.config(state="disabled")
+        scan_btn = self._button(bar, "進階：掃描 EC 電池資料頁（實驗性）",
+                                lambda: self._battery_page_scan(win, txt, status, report, scan_btn))
+        scan_btn.pack(side="right")
+        scan_btn.config(state="disabled")
         report = {"text": None, "path": None}
 
         def worker():
@@ -2260,7 +2328,52 @@ class App:
             txt.insert("1.0", report["text"])
             txt.config(state="disabled")
             copy_btn.config(state="normal")
+            if hasattr(self.hw, "scan_battery_pages"):
+                scan_btn.config(state="normal")
             status.config(text=f"已儲存：{report['path']}" if report["path"] else "（無法儲存檔案）")
+
+        threading.Thread(target=worker, daemon=True).start()
+        poll()
+
+    def _battery_page_scan(self, win, txt, status, report, btn):
+        if not messagebox.askyesno(
+                APP_NAME,
+                "進階掃描會暫時切換 EC 的「電池資料頁」選擇暫存器（0x81），"
+                "逐頁讀取電池資料，完成後立即還原。\n\n"
+                "這個暫存器只決定顯示哪一頁電池資料，不會控制任何硬體；"
+                "最壞情況是 Windows 在同一瞬間讀到一次錯誤的電量數值，下次更新就會恢復。\n\n"
+                "掃描前請先記下 Lenovo 軟體顯示的電池溫度，以便比對。要繼續嗎？",
+                parent=win):
+            return
+        btn.config(state="disabled")
+        status.config(text="掃描中…")
+        snap = self.monitor.get()
+        b = (snap.get("batteries") or [{}])[0]
+        ref = {"剩餘容量 mWh": b.get("capacity"), "滿充容量 mWh": b.get("full"),
+               "設計容量 mWh": b.get("designed"), "電壓 mV": b.get("voltage")}
+        result = {}
+
+        def worker():
+            try:
+                orig, pages = self.hw.scan_battery_pages()
+                result["lines"] = analyze_battery_pages(orig, pages, ref)
+            except Exception as e:  # noqa: BLE001
+                result["lines"] = [f"掃描失敗：{e}"]
+
+        def poll():
+            if not win.winfo_exists():
+                return
+            if "lines" not in result:
+                win.after(200, poll)
+                return
+            extra = "\n\n【4】EC 電池資料頁掃描（實驗性）\n" + "\n".join("  " + x for x in result["lines"])
+            report["text"] = (report["text"] or "") + extra
+            report["path"] = save_diag_report(report["text"])
+            txt.config(state="normal")
+            txt.insert("end", extra)
+            txt.see("end")
+            txt.config(state="disabled")
+            status.config(text=f"掃描完成，已儲存：{report['path']}")
 
         threading.Thread(target=worker, daemon=True).start()
         poll()
