@@ -3,7 +3,7 @@
 ## v1.3.0 — 2026-11-29
 
 - 發佈版內含 InpOut（inpoutx64.dll），下載單一 FanControl.exe 即可使用
-- 建置時從 Highrez 官方下載 InpOut，並以 SHA-256 與數位簽章驗證
+- 建置時從 Highrez 官方下載 InpOut，並以固定的 SHA-256 驗證檔案未被更動
 - build_exe.bat 偵測到 inpoutx64.dll 時自動內嵌進 exe
 
 ## v1.2.1 — 2026-11-29
