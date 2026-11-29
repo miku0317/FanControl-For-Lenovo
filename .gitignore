@@ -5,6 +5,7 @@ dist/
 *.spec
 *.zip
 # 使用者設定
+fancontrol_config.json
 t430fan_config.json
 # 第三方驅動（請自行下載，不放進版本庫）
 *.dll

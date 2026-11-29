@@ -19,7 +19,7 @@ import subprocess
 import sys
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
-MAIN = os.path.join(ROOT, "t430fan.py")
+MAIN = os.path.join(ROOT, "fancontrol.py")
 CHANGELOG = os.path.join(ROOT, "CHANGELOG.md")
 VERSION_RE = re.compile(r'^VERSION = "(\d+)\.(\d+)\.(\d+)"', re.M)
 
@@ -41,7 +41,7 @@ def main():
     src = open(MAIN, encoding="utf-8").read()
     m = VERSION_RE.search(src)
     if not m:
-        sys.exit("在 t430fan.py 找不到 VERSION")
+        sys.exit("在 fancontrol.py 找不到 VERSION")
     major, minor, patch = map(int, m.groups())
     old = f"{major}.{minor}.{patch}"
     if bump == "major":

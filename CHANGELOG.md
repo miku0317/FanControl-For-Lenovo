@@ -1,5 +1,13 @@
 # 更新紀錄
 
+## v1.2.0 — 2026-11-29
+
+- 支援所有 Lenovo ThinkPad 機種（不再限定 T430）
+- 啟動時偵測機型；非 ThinkPad（IdeaPad、Legion、Yoga、ThinkBook 等）自動停用風扇控制，只提供監控
+- 新增 --force-ec 參數與 force_ec 設定，可強制啟用 EC（風險自負）
+- 標題列顯示偵測到的機型
+- 主程式改名為 fancontrol.py，設定檔改為 fancontrol_config.json（自動讀取舊設定檔）
+
 ## v1.1.0 — 2026-11-29
 
 - 程式名稱改為 FanControl（視窗標題、系統匣、打包的 exe 名稱）

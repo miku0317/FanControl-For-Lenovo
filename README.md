@@ -1,8 +1,22 @@
 # FanControl-For-Lenovo
 
-ThinkPad T430 專用的風扇控制與系統監控程式（Windows 10 / 11，圖形介面）。
+Lenovo ThinkPad 的風扇控制與系統監控程式（Windows 10 / 11，圖形介面）。
 
 ![FanControl 介面](screenshot.png)
+
+## 支援機型
+
+| 機種 | 風扇控制 | 監控 |
+|---|---|---|
+| **ThinkPad**（T / X / W / P / L / E 等系列，例如 T430、T480、X230、X1 Carbon） | ✅ | ✅ |
+| IdeaPad、Legion、Yoga、ThinkBook 等其他 Lenovo 機種 | ❌ 自動停用 | ✅ CPU、電池 |
+| 其他品牌 | ❌ 自動停用 | ✅ CPU、電池 |
+
+風扇控制使用 ThinkPad 標準的內嵌控制器（EC）介面（風扇暫存器 `0x2F`，與 Linux `thinkpad_acpi` 相同）。這是 ThinkPad 系列的設計，**不是所有 Lenovo 電腦都通用**：IdeaPad、Legion 等機種的 EC 配置完全不同，寫入同一個位址可能造成無法預期的結果，所以程式啟動時會讀取機型（SMBIOS），不是 ThinkPad 就只提供監控。
+
+如果你確定自己的機型相容，可以用 `--force-ec` 參數啟動，或在設定檔設定 `"force_ec": true` 強制啟用（風險自負）。
+
+以 ThinkPad T430 為主要目標開發。其他 ThinkPad 機型應可使用，但 EC 溫度感測器的對應可能不同；雙風扇機種（例如 P50/P70、X1 Extreme）的轉速只會顯示第一顆風扇。歡迎回報測試結果。
 
 ## 功能
 
@@ -39,9 +53,9 @@ ThinkPad T430 專用的風扇控制與系統監控程式（Windows 10 / 11，圖
 ## 安裝
 
 1. 安裝 [Python 3.8 以上版本](https://www.python.org/downloads/windows/)（64 位元），安裝時勾選 *Add python.exe to PATH*。Tkinter 已內建，**不需要安裝其他套件**。
-2. 下載 **InpOut32/64**（Highrez 的 *InpOutBinaries*），把壓縮檔裡 `x64` 資料夾中的 **`inpoutx64.dll`** 複製到 `t430fan.py` 同一個資料夾。
+2. 下載 **InpOut32/64**（Highrez 的 *InpOutBinaries*），把壓縮檔裡 `x64` 資料夾中的 **`inpoutx64.dll`** 複製到 `fancontrol.py` 同一個資料夾。
    - 也可以改用 `WinRing0x64.dll` 加 `WinRing0x64.sys`（程式會自動偵測）。
-3. 雙擊 `run.bat`（或 `python t430fan.py`），同意 UAC 的系統管理員權限要求。
+3. 雙擊 `run.bat`（或 `python fancontrol.py`），同意 UAC 的系統管理員權限要求。
 
 > 如果沒有放 DLL，或沒有系統管理員權限，程式仍會啟動，但只有**監控**功能（CPU 溫度改由 ACPI 熱區讀取），風扇控制會停用。
 
@@ -62,7 +76,7 @@ ThinkPad T430 專用的風扇控制與系統監控程式（Windows 10 / 11，圖
 - **手動固定等級**：拖動滑桿，等級 0（停止）到 7，8 = 全速。拖動滑桿會自動切換到手動模式。
 - **EC 溫度感測器**卡片列出 `0x78`–`0x7F` 的原始讀數（`--` 表示沒有該感測器）。
 
-### 設定檔 `t430fan_config.json`
+### 設定檔 `fancontrol_config.json`
 
 設定會自動存在程式同一個資料夾，可以直接編輯：
 
@@ -77,16 +91,19 @@ ThinkPad T430 專用的風扇控制與系統監控程式（Windows 10 / 11，圖
   "battery_temp_ec_reg": 124,
   "minimize_to_tray": true,
   "close_to_tray": false,
-  "start_minimized": false
+  "start_minimized": false,
+  "force_ec": false
 }
 ```
 
 - `poll_interval`：更新間隔（0.5–5 秒）。
-- `battery_temp_ec_reg`：Windows 電池驅動不提供溫度時，用哪一個 EC 感測器當作電池溫度（十進位，`124` = `0x7C`）。T430 的感測器對應沒有官方文件，請對照「EC 溫度感測器」卡片確認。
+- `battery_temp_ec_reg`：Windows 電池驅動不提供溫度時，用哪一個 EC 感測器當作電池溫度（十進位，`124` = `0x7C`）。各機型的感測器對應沒有官方文件，請對照「EC 溫度感測器」卡片確認。
+- `force_ec`：非 ThinkPad 也強制啟用 EC 存取與風扇控制（風險自負）。
+- 從 v1.1 升級時，舊的 `t430fan_config.json` 會被自動讀取。
 
 ## 已知限制
 
-- **電池溫度**：T430 的 Windows ACPI 電池驅動通常不提供溫度，這時會改讀 EC 感測器 `0x7C`（多數 ThinkPad 為主電池感測器）。如果該值不存在，會顯示「--」。
+- **電池溫度**：ThinkPad 的 Windows ACPI 電池驅動通常不提供溫度，這時會改讀 EC 感測器 `0x7C`（多數 ThinkPad 為主電池感測器）。如果該值不存在，會顯示「--」。
 - **EC 存取競爭**：Windows 的 ACPI 驅動也會使用同一組 EC port。程式有等待閒置、逾時重試，而且只在需要時才寫入風扇暫存器，但無法和系統驅動完全互斥（TPFanControl 等同類工具也一樣）。偶爾出現的異常讀數會被過濾。
 - 不要同時執行 TPFanControl、Lenovo 的風扇工具或其他會寫入 EC 的程式。
 - 如果程式被強制結束（例如工作管理員結束），風扇會停在最後設定的等級，直到重新開啟本程式、切回 BIOS 模式，或重新開機。
@@ -94,7 +111,7 @@ ThinkPad T430 專用的風扇控制與系統監控程式（Windows 10 / 11，圖
 
 ## 發佈新版本
 
-版本號寫在 `t430fan.py` 的 `VERSION`，更新紀錄在 [CHANGELOG.md](CHANGELOG.md)。用 `release.py` 一次完成更新版本號、寫入 CHANGELOG、git commit、建立 `vX.Y.Z` 標籤並推送到 GitHub：
+版本號寫在 `fancontrol.py` 的 `VERSION`，更新紀錄在 [CHANGELOG.md](CHANGELOG.md)。用 `release.py` 一次完成更新版本號、寫入 CHANGELOG、git commit、建立 `vX.Y.Z` 標籤並推送到 GitHub：
 
 ```bash
 python release.py patch "修正 xxx"
@@ -109,7 +126,7 @@ python release.py minor "新增 xxx" "改善 yyy"
 ## 檔案
 
 ```
-t430fan.py        主程式（單一檔案，只用標準函式庫）
+fancontrol.py     主程式（單一檔案，只用標準函式庫）
 run.bat           啟動
 build_exe.bat     打包成 exe
 release.py        發佈新版本（版本號、CHANGELOG、git 標籤、推送）

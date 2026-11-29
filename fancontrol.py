@@ -1,7 +1,11 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-FanControl —— ThinkPad T430 風扇控制與系統監控（Windows 10/11）
+FanControl —— Lenovo ThinkPad 風扇控制與系統監控（Windows 10/11）
+
+支援使用 ThinkPad 標準 EC 介面的機種（T / X / W / P / L / E 等系列）。
+啟動時會偵測機型；非 ThinkPad（IdeaPad、Legion、Yoga、ThinkBook…）的 EC 配置不同，
+預設只提供監控、停用風扇控制。
 
 功能
   * 風扇控制：BIOS 自動 / 智慧溫控曲線 / 手動等級 0–7 / 全速
@@ -39,7 +43,7 @@ from tkinter import font as tkfont
 from tkinter import messagebox
 
 APP_NAME = "FanControl"
-VERSION = "1.1.0"   # 發佈新版請用 release.py 更新
+VERSION = "1.2.0"   # 發佈新版請用 release.py 更新
 IS_WIN = sys.platform == "win32"
 IS_64 = ctypes.sizeof(ctypes.c_void_p) == 8
 
@@ -104,17 +108,22 @@ DEFAULT_CONFIG = {
     "minimize_to_tray": True,    # 最小化時縮到系統匣
     "close_to_tray": False,      # 按視窗 X 時縮到系統匣（不結束程式）
     "start_minimized": False,    # 啟動時直接最小化
+    "force_ec": False,           # 非 ThinkPad 也強制啟用 EC（風險自負）
 }
 
 
 def config_path():
-    return os.path.join(app_dir(), "t430fan_config.json")
+    return os.path.join(app_dir(), "fancontrol_config.json")
 
 
 def load_config():
     cfg = json.loads(json.dumps(DEFAULT_CONFIG))
+    path = config_path()
+    old = os.path.join(app_dir(), "t430fan_config.json")   # v1.1 以前的檔名
+    if not os.path.exists(path) and os.path.exists(old):
+        path = old
     try:
-        with open(config_path(), "r", encoding="utf-8") as f:
+        with open(path, "r", encoding="utf-8") as f:
             data = json.load(f)
         for k in cfg:
             if k in data:
@@ -133,7 +142,7 @@ def load_config():
     cfg["critical_temp"] = int(min(100, max(60, int(cfg["critical_temp"]))))
     cfg["poll_interval"] = float(min(5.0, max(0.5, float(cfg["poll_interval"]))))
     cfg["battery_temp_ec_reg"] = int(cfg["battery_temp_ec_reg"]) & 0xFF
-    for k in ("minimize_to_tray", "close_to_tray", "start_minimized"):
+    for k in ("minimize_to_tray", "close_to_tray", "start_minimized", "force_ec"):
         cfg[k] = bool(cfg[k])
     return cfg
 
@@ -168,9 +177,53 @@ def validate_curve(points):
 
 
 # ════════════════════════════════════════════════════════════════════
+#  機型偵測（SMBIOS，透過登錄檔）
+# ════════════════════════════════════════════════════════════════════
+def detect_model():
+    info = {"maker": "", "product": "", "version": "", "family": ""}
+    if not IS_WIN:
+        return info
+    import winreg
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE,
+                            r"HARDWARE\DESCRIPTION\System\BIOS") as k:
+            for key, name in (("maker", "SystemManufacturer"), ("product", "SystemProductName"),
+                              ("version", "SystemVersion"), ("family", "SystemFamily")):
+                try:
+                    info[key] = str(winreg.QueryValueEx(k, name)[0]).strip()
+                except OSError:
+                    pass
+    except OSError:
+        pass
+    return info
+
+
+def model_name(info):
+    """Lenovo 把機型名稱（如 ThinkPad T430）放在 SystemVersion，型號代碼放在 SystemProductName。"""
+    maker = info.get("maker", "")
+    if "lenovo" in maker.lower():
+        for key in ("version", "family"):
+            v = info.get(key, "")
+            if v and v.lower() not in ("lenovo", "none", "default string"):
+                return v
+        return f"Lenovo {info.get('product', '')}".strip()
+    name = f"{maker} {info.get('product', '')}".strip()
+    return name or "未知機型"
+
+
+def is_thinkpad(info):
+    text = " ".join(info.get(k, "") for k in ("version", "family", "product")).lower()
+    return "thinkpad" in text
+
+
+# ════════════════════════════════════════════════════════════════════
 #  I/O Port 存取（InpOut / WinRing0）
 # ════════════════════════════════════════════════════════════════════
 class PortIOError(Exception):
+    pass
+
+
+class UnsupportedModel(Exception):
     pass
 
 
@@ -1381,8 +1434,9 @@ class Chart(tk.Canvas):
 
 class App:
     def __init__(self, root, hw, monitor, controller, cfg, warn=None,
-                 tray=None, tray_events=None, start_minimized=False):
+                 tray=None, tray_events=None, start_minimized=False, model="ThinkPad"):
         self.root, self.hw, self.monitor = root, hw, monitor
+        self.model = model
         self.controller, self.cfg = controller, cfg
         self.tray, self.tray_events = tray, tray_events
         self.scale = max(1.0, root.winfo_fpixels("1i") / 96.0)
@@ -1422,7 +1476,7 @@ class App:
         tk.Frame(hdr, bg=RED, width=self.px(6), height=self.px(22)).pack(side="left")
         tk.Label(hdr, text=f" {APP_NAME}", bg=BG, fg=FG,
                  font=(self.font, 14, "bold")).pack(side="left")
-        tk.Label(hdr, text=f"v{VERSION} · ThinkPad T430", bg=BG, fg=MUTED,
+        tk.Label(hdr, text=f"v{VERSION} · {self.model}", bg=BG, fg=MUTED,
                  font=(self.font, 9)).pack(side="left", padx=(self.px(8), 0), pady=(self.px(4), 0))
         ok = self.hw.can_control
         self._button(hdr, "最小化到系統匣" if self.tray else "最小化",
@@ -1920,6 +1974,14 @@ def main():
         warn = "未取得系統管理員權限，風扇控制已停用，只能監控。"
 
     cfg = load_config()
+    if demo:
+        model = "ThinkPad（展示模式）"
+        thinkpad = True
+    else:
+        info = detect_model()
+        model = model_name(info)
+        thinkpad = is_thinkpad(info)
+    force_ec = cfg["force_ec"] or "--force-ec" in sys.argv
 
     if demo:
         hw = DemoHardware()
@@ -1927,9 +1989,18 @@ def main():
         battery = DemoBattery()
     else:
         try:
+            if not thinkpad and not force_ec:
+                raise UnsupportedModel(model)
             if not is_admin():
                 raise PortIOError("未以系統管理員身分執行")
             hw = ECHardware(PortIO())
+        except UnsupportedModel:
+            hw = MonitorOnlyHardware(f"風扇控制停用：{model} 不是 ThinkPad，EC 配置不同")
+            warn = warn or (f"偵測到的機型：{model}\n\n"
+                            "風扇控制只支援 Lenovo ThinkPad 系列（使用 ThinkPad 標準 EC 介面）。\n"
+                            "IdeaPad、Legion、Yoga、ThinkBook 等機種的 EC 配置不同，"
+                            "寫入錯誤的暫存器可能造成危險，因此已停用風扇控制，只提供監控。\n\n"
+                            "如果確定你的機型相容，可以用 --force-ec 參數啟動（風險自負）。")
         except (PortIOError, ECError, OSError) as e:
             reason = str(e).replace("\n", "；")
             hw = MonitorOnlyHardware(f"風扇控制停用：{reason}")
@@ -1957,7 +2028,7 @@ def main():
 
     root = tk.Tk()
     start_min = cfg["start_minimized"] or "--minimized" in sys.argv
-    App(root, hw, monitor, controller, cfg, warn, tray, tray_events, start_min)
+    App(root, hw, monitor, controller, cfg, warn, tray, tray_events, start_min, model)
     monitor.start()
     try:
         root.mainloop()
