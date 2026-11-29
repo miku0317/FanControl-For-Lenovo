@@ -43,7 +43,7 @@ from tkinter import font as tkfont
 from tkinter import messagebox
 
 APP_NAME = "FanControl"
-VERSION = "1.6.0"   # 發佈新版請用 release.py 更新
+VERSION = "1.7.0"   # 發佈新版請用 release.py 更新
 IS_WIN = sys.platform == "win32"
 IS_64 = ctypes.sizeof(ctypes.c_void_p) == 8
 
@@ -110,6 +110,7 @@ DEFAULT_CONFIG = {
     "start_minimized": False,    # 啟動時直接最小化
     "force_ec": False,           # 非 ThinkPad 也強制啟用 EC（風險自負）
     "battery_ec_page": True,     # 從 ThinkPad EC 電池資料頁讀取電池溫度與循環次數
+    "smoothing": 5,              # 智慧曲線使用最近 N 秒的平均溫度（0 = 不平滑）
 }
 
 
@@ -142,6 +143,7 @@ def load_config():
     cfg["hysteresis"] = int(min(15, max(0, int(cfg["hysteresis"]))))
     cfg["critical_temp"] = int(min(100, max(60, int(cfg["critical_temp"]))))
     cfg["poll_interval"] = float(min(5.0, max(0.5, float(cfg["poll_interval"]))))
+    cfg["smoothing"] = int(min(30, max(0, int(cfg["smoothing"]))))
     cfg["battery_temp_ec_reg"] = int(cfg["battery_temp_ec_reg"]) & 0xFF
     for k in ("minimize_to_tray", "close_to_tray", "start_minimized", "force_ec",
               "battery_ec_page"):
@@ -1091,6 +1093,18 @@ class FanController:
         self.temp_fail = 0
         self.target = None          # 目前程式要求的等級（0–8）或 None = BIOS
         self.status = ""
+        self.history = deque()      # (時間, 溫度)，供溫度平滑使用
+        self.smoothed = None
+
+    def smooth(self, temp, window):
+        """記錄溫度並回傳最近 window 秒的平均（window = 0 時直接回傳原值）。"""
+        now = time.monotonic()
+        self.history.append((now, temp))
+        while self.history and now - self.history[0][0] > max(window, 0.1):
+            self.history.popleft()
+        if window <= 0:
+            return temp
+        return round(sum(t for _, t in self.history) / len(self.history))
 
     # ---- GUI 呼叫 ----
     def set_mode(self, mode):
@@ -1141,7 +1155,10 @@ class FanController:
             curve = [list(p) for p in self.cfg["curve"]]
             hyst = self.cfg["hysteresis"]
             crit = self.cfg["critical_temp"]
+            window = self.cfg["smoothing"]
 
+        if temp is not None:
+            self.smoothed = self.smooth(temp, window)
         try:
             if mode == "bios":
                 self.emergency = False
@@ -1171,8 +1188,10 @@ class FanController:
                 self.status = (f"⚠ 過熱保護：{temp}°C，強制全速"
                                f"（≥{crit}°C 觸發，≤{crit - 5}°C 解除）")
             elif mode == "smart":
-                level = self._smart(temp, curve, hyst)
-                self.status = f"智慧曲線：{temp}°C → {level_text(level)}"
+                # 過熱保護用即時溫度；曲線用平均溫度，避免瞬間高溫讓風扇忽快忽慢
+                level = self._smart(self.smoothed, curve, hyst)
+                avg = f"（{window} 秒平均 {self.smoothed}°C）" if window else ""
+                self.status = f"智慧曲線：{temp}°C{avg} → {level_text(level)}"
             else:
                 level = manual
                 self.status = f"手動：{level_text(level)}"
@@ -1223,6 +1242,13 @@ class Monitor(threading.Thread):
             self.stop_event.wait(max(0.2, interval - (time.monotonic() - t0)))
 
     def _tick(self):
+        hb = getattr(self, "heartbeat", None)
+        if hb:                      # 讓守護程序知道主程式還在正常運作
+            try:
+                with open(hb, "w") as f:
+                    f.write(str(time.time()))
+            except OSError:
+                pass
         snap = {}
         try:
             snap["cpu_usage"] = self.cpu.read() if self.cpu else None
@@ -1846,7 +1872,7 @@ class App:
         self.build()
         self.load_controls()
         self.root.after(200, self.refresh)
-        if self.tray:
+        if self.tray_events is not None:
             self.root.after(150, self.poll_tray)
         if start_minimized:
             self.root.after(100, lambda: self.minimize(quiet=True))
@@ -1979,16 +2005,24 @@ class App:
         self.apply_btn.pack(side="left")
         self.reset_btn = self._button(btns, "還原預設", self.on_reset_curve)
         self.reset_btn.pack(side="left", padx=self.px(6))
+        sp = self._spin(btns, 0, 30, width=3, cmd=lambda: self.on_option("smoothing"))
+        sp.bind("<Return>", lambda e: self.on_option("smoothing"))
+        sp.bind("<FocusOut>", lambda e: self.on_option("smoothing"))
+        tk.Label(btns, text="秒", bg=CARD, fg=FG, font=(self.font, 9)).pack(side="right")
+        sp.pack(side="right", padx=self.px(4))
+        tk.Label(btns, text="溫度平滑", bg=CARD, fg=FG, font=(self.font, 9)).pack(side="right")
+        self.smooth_spin = sp
         tk.Label(f, text="留空的欄位會被忽略。等級越高越快；等級 0 = 風扇停止。",
                  bg=CARD, fg=MUTED, font=(self.font, 8), anchor="w",
                  justify="left").pack(fill="x", padx=self.px(12))
-        self.mode_widgets += self.curve_t + self.curve_l + [self.apply_btn, self.reset_btn]
+        self.mode_widgets += self.curve_t + self.curve_l + [self.apply_btn, self.reset_btn,
+                                                            self.smooth_spin]
 
     def build_safety_panel(self, parent):
         f = self.panel(parent, 2, "安全與設定")
         rows = (("過熱保護（強制全速）°C", "critical_temp", 60, 100),
                 ("降速遲滯 °C", "hysteresis", 0, 15))
-        self.opt_spins = {}
+        self.opt_spins = {"smoothing": self.smooth_spin}
         for text, key, lo, hi in rows:
             row = tk.Frame(f, bg=CARD)
             row.pack(fill="x", padx=self.px(12), pady=self.px(2))
@@ -2013,6 +2047,20 @@ class App:
             if not self.tray and key != "start_minimized":
                 cb.config(state="disabled")
             self.tray_vars[key] = var
+        self.autostart_var = tk.BooleanVar(value=False)
+        self.autostart_cb = tk.Checkbutton(
+            f, text="登入 Windows 時自動啟動", variable=self.autostart_var,
+            command=self.on_autostart, bg=CARD, fg=FG, selectcolor=CARD2, activebackground=CARD,
+            activeforeground=FG, font=(self.font, 9), anchor="w", highlightthickness=0,
+            disabledforeground=MUTED, pady=0)
+        self.autostart_cb.pack(fill="x", padx=self.px(8))
+        if not IS_WIN or not is_admin():
+            self.autostart_cb.config(state="disabled")
+        else:   # 查詢排程工作需要一點時間，放到背景
+            def check():
+                on = autostart_enabled()
+                self.root.after(0, lambda: self.autostart_var.set(on))
+            threading.Thread(target=check, daemon=True).start()
         b = self._button(f, "立即交回 BIOS 控制", lambda: self.set_mode("bios"))
         b.pack(anchor="w", padx=self.px(12), pady=self.px(8))
         self.mode_widgets.append(b)
@@ -2088,7 +2136,7 @@ class App:
 
     def on_option(self, key):
         sp = self.opt_spins[key]
-        lo, hi = (60, 100) if key == "critical_temp" else (0, 15)
+        lo, hi = {"critical_temp": (60, 100), "hysteresis": (0, 15), "smoothing": (0, 30)}[key]
         try:
             v = int(sp.get())
         except ValueError:
@@ -2099,6 +2147,15 @@ class App:
         if v != self.cfg[key]:
             self.controller.set_option(key, v)
             save_config(self.cfg)
+
+    def on_autostart(self):
+        want = bool(self.autostart_var.get())
+        ok, msg = set_autostart(want)
+        if not ok:
+            self.autostart_var.set(not want)
+            messagebox.showerror(APP_NAME, f"無法{'建立' if want else '移除'}開機自動啟動：\n{msg}")
+        else:
+            self.flash("已設定登入時自動啟動（縮到系統匣）" if want else "已取消開機自動啟動")
 
     def on_tray_option(self, key, var):
         self.cfg[key] = bool(var.get())
@@ -2471,7 +2528,204 @@ def shutdown(monitor, controller, hw):
 # ════════════════════════════════════════════════════════════════════
 #  主程式
 # ════════════════════════════════════════════════════════════════════
+TASK_NAME = "FanControl"
+
+
+def launch_command(*extra):
+    """回傳 (執行檔, 參數字串)，用來重新啟動自己（工作排程器、守護程序）。"""
+    if getattr(sys, "frozen", False):
+        return sys.executable, subprocess.list2cmdline(list(extra))
+    exe = sys.executable
+    w = os.path.join(os.path.dirname(exe), "pythonw.exe")
+    if os.path.isfile(w):
+        exe = w
+    return exe, subprocess.list2cmdline([os.path.abspath(__file__), *extra])
+
+
+def _run_quiet(args):
+    r = subprocess.run(args, capture_output=True, creationflags=0x08000000)
+    enc = "mbcs" if IS_WIN else "utf-8"
+    return r.returncode, (r.stdout + r.stderr).decode(enc, "replace").strip()
+
+
+# ---------------- 開機自動啟動（工作排程器） ----------------
+def autostart_enabled():
+    if not IS_WIN:
+        return False
+    try:
+        return _run_quiet(["schtasks", "/Query", "/TN", TASK_NAME])[0] == 0
+    except OSError:
+        return False
+
+
+def set_autostart(enable):
+    """建立或刪除登入時以最高權限啟動的排程工作。回傳 (成功, 訊息)。"""
+    if not IS_WIN:
+        return False, "只支援 Windows"
+    if not enable:
+        rc, out = _run_quiet(["schtasks", "/Delete", "/TN", TASK_NAME, "/F"])
+        return rc == 0, out
+    from xml.sax.saxutils import escape
+    exe, args = launch_command("--minimized")
+    user = f"{os.environ.get('USERDOMAIN', '')}\\{os.environ.get('USERNAME', '')}".lstrip("\\")
+    xml = f"""<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo><Description>{escape(APP_NAME)}：登入時以系統管理員權限啟動並縮到系統匣</Description></RegistrationInfo>
+  <Triggers>
+    <LogonTrigger><Enabled>true</Enabled><UserId>{escape(user)}</UserId><Delay>PT10S</Delay></LogonTrigger>
+  </Triggers>
+  <Principals>
+    <Principal id="Author"><UserId>{escape(user)}</UserId><LogonType>InteractiveToken</LogonType><RunLevel>HighestAvailable</RunLevel></Principal>
+  </Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <AllowHardTerminate>true</AllowHardTerminate>
+    <StartWhenAvailable>false</StartWhenAvailable>
+    <IdleSettings><StopOnIdleEnd>false</StopOnIdleEnd><RestartOnIdle>false</RestartOnIdle></IdleSettings>
+    <AllowStartOnDemand>true</AllowStartOnDemand>
+    <Enabled>true</Enabled>
+    <Hidden>false</Hidden>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <Priority>5</Priority>
+  </Settings>
+  <Actions Context="Author">
+    <Exec><Command>{escape(exe)}</Command><Arguments>{escape(args)}</Arguments><WorkingDirectory>{escape(app_dir())}</WorkingDirectory></Exec>
+  </Actions>
+</Task>
+"""
+    import tempfile
+    path = os.path.join(tempfile.gettempdir(), "fancontrol_task.xml")
+    try:
+        with open(path, "w", encoding="utf-16") as f:
+            f.write(xml)
+        rc, out = _run_quiet(["schtasks", "/Create", "/TN", TASK_NAME, "/XML", path, "/F"])
+    finally:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+    return rc == 0, out
+
+
+# ---------------- 單一執行個體 ----------------
+_MUTEX_NAME = "Local\\FanControl.SingleInstance"
+_SHOW_EVENT_NAME = "Local\\FanControl.ShowWindow"
+
+
+def acquire_single_instance():
+    """已有另一個執行個體時，通知它顯示視窗並回傳 False。"""
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.CreateMutexW.restype = c_void_p
+    k32.CreateMutexW.argtypes = [c_void_p, ctypes.c_int, ctypes.c_wchar_p]
+    k32.OpenEventW.restype = c_void_p
+    k32.OpenEventW.argtypes = [u32, ctypes.c_int, ctypes.c_wchar_p]
+    k32.SetEvent.argtypes = [c_void_p]
+    k32.CloseHandle.argtypes = [c_void_p]
+    global _mutex_handle
+    _mutex_handle = k32.CreateMutexW(None, 0, _MUTEX_NAME)
+    if ctypes.get_last_error() != 183:          # ERROR_ALREADY_EXISTS
+        return True
+    ev = k32.OpenEventW(0x0002, 0, _SHOW_EVENT_NAME)   # EVENT_MODIFY_STATE
+    if ev:
+        k32.SetEvent(ev)
+        k32.CloseHandle(ev)
+    return False
+
+
+def listen_show_requests(events):
+    """背景等待「顯示視窗」事件（使用者再次開啟程式時觸發）。"""
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.CreateEventW.restype = c_void_p
+    k32.CreateEventW.argtypes = [c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_wchar_p]
+    k32.WaitForSingleObject.argtypes = [c_void_p, u32]
+    k32.WaitForSingleObject.restype = u32
+    ev = k32.CreateEventW(None, 0, 0, _SHOW_EVENT_NAME)   # 自動重設
+    if not ev:
+        return
+
+    def loop():
+        while True:
+            if k32.WaitForSingleObject(ev, 0xFFFFFFFF) == 0:
+                events.put(("show",))
+    threading.Thread(target=loop, daemon=True).start()
+
+
+# ---------------- 守護程序（主程式消失或無回應時交回 BIOS） ----------------
+WATCHDOG_STALE_SEC = 20
+
+
+def heartbeat_path(pid=None):
+    import tempfile
+    return os.path.join(tempfile.gettempdir(), f"fancontrol_heartbeat_{pid or os.getpid()}")
+
+
+def start_watchdog():
+    exe, args = launch_command("--watchdog", str(os.getpid()))
+    env = dict(os.environ, PYINSTALLER_RESET_ENVIRONMENT="1")   # 讓子程序自行解壓，不共用主程式的暫存目錄
+    try:
+        return subprocess.Popen(f'"{exe}" {args}', env=env, close_fds=True,
+                                creationflags=0x08000000 | 0x00000200)
+    except OSError:
+        return None
+
+
+def watchdog_main(ppid):
+    """獨立程序：等待主程式結束（或心跳停止超過 20 秒），就把風扇交回 BIOS 自動。"""
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.OpenProcess.restype = c_void_p
+    k32.OpenProcess.argtypes = [u32, ctypes.c_int, u32]
+    k32.WaitForSingleObject.argtypes = [c_void_p, u32]
+    k32.WaitForSingleObject.restype = u32
+    proc = k32.OpenProcess(0x00100000, 0, ppid)          # SYNCHRONIZE
+    if not proc:
+        return
+    try:
+        io = PortIO()
+    except PortIOError:
+        return
+    ec = EmbeddedController(io)
+    hb = heartbeat_path(ppid)
+
+    def restore():
+        for _ in range(3):
+            try:
+                if fan_reg_matches(FAN_AUTO, ec.read(FAN_REG)):
+                    return
+                ec.write(FAN_REG, FAN_AUTO)
+            except ECError:
+                time.sleep(0.1)
+
+    stale = False
+    while True:
+        if k32.WaitForSingleObject(proc, 2000) == 0:      # 主程式已結束
+            restore()
+            break
+        try:
+            age = time.time() - os.path.getmtime(hb)
+        except OSError:
+            age = 0
+        if age > WATCHDOG_STALE_SEC and not stale:
+            restore()                                     # 主程式卡住：先交回 BIOS
+            stale = True
+        elif age <= WATCHDOG_STALE_SEC:
+            stale = False
+    try:
+        os.remove(hb)
+    except OSError:
+        pass
+    io.close()
+
+
 def main():
+    if "--watchdog" in sys.argv:
+        try:
+            watchdog_main(int(sys.argv[sys.argv.index("--watchdog") + 1]))
+        except (IndexError, ValueError):
+            pass
+        return
+
     demo = "--demo" in sys.argv or not IS_WIN
     warn = None
 
@@ -2485,6 +2739,9 @@ def main():
         if relaunch_as_admin():
             return
         warn = "未取得系統管理員權限，風扇控制已停用，只能監控。"
+
+    if IS_WIN and not demo and not acquire_single_instance():
+        return      # 已在執行：已通知原本的視窗顯示出來
 
     cfg = load_config()
     if demo:
@@ -2540,6 +2797,14 @@ def main():
         if t.start_and_wait():
             tray = t
             atexit.register(t.stop)
+        if not demo:
+            listen_show_requests(tray_events)
+
+    if IS_WIN and not demo and hw.can_control:
+        monitor.heartbeat = heartbeat_path()
+        start_watchdog()
+        if autostart_enabled():          # 程式搬移位置後，自動更新排程工作的路徑
+            threading.Thread(target=set_autostart, args=(True,), daemon=True).start()
 
     root = tk.Tk()
     start_min = cfg["start_minimized"] or "--minimized" in sys.argv
