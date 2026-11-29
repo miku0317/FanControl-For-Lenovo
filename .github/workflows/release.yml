@@ -1,0 +1,75 @@
+# 版本號（fancontrol.py 的 VERSION）變更後推送到 main，就會自動：
+#   1. 在 Windows 上用 PyInstaller 打包 FanControl.exe
+#   2. 建立 GitHub Release（標籤 vX.Y.Z，說明取自 CHANGELOG.md）
+#   3. 上傳 FanControl.exe 與 FanControl.zip
+# 檔名固定，因此 README 的「下載最新版」連結永遠指向最新版本。
+name: Release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 讀取版本號
+        id: ver
+        run: |
+          v=$(python -c "import re; print(re.search(r'^VERSION = \"(\d+\.\d+\.\d+)\"', open('fancontrol.py', encoding='utf-8').read(), re.M).group(1))")
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+          if gh release view "v$v" >/dev/null 2>&1; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+            echo "v$v 已經發佈過，略過。"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+            echo "準備發佈 v$v"
+          fi
+
+      - uses: actions/setup-python@v5
+        if: steps.ver.outputs.exists == 'false'
+        with:
+          python-version: "3.12"
+
+      - name: 打包 exe
+        if: steps.ver.outputs.exists == 'false'
+        run: |
+          python -m pip install --upgrade pip pyinstaller
+          python -m PyInstaller --noconfirm --onefile --windowed --uac-admin --name FanControl fancontrol.py
+
+      - name: 製作 zip 與發佈說明
+        if: steps.ver.outputs.exists == 'false'
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          mkdir -p FanControl
+          cp dist/FanControl.exe README.md CHANGELOG.md FanControl/
+          cp dist/FanControl.exe ./FanControl.exe
+          python -m zipfile -c FanControl.zip FanControl/
+          python .github/scripts/release_notes.py "$VERSION" notes.md
+
+      - name: 建立 GitHub Release
+        if: steps.ver.outputs.exists == 'false'
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          gh release create "v$VERSION" FanControl.zip FanControl.exe \
+            --title "FanControl v$VERSION" \
+            --notes-file notes.md \
+            --target "$GITHUB_SHA" \
+            --latest

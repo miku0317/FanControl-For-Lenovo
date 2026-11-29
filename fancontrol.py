@@ -43,7 +43,7 @@ from tkinter import font as tkfont
 from tkinter import messagebox
 
 APP_NAME = "FanControl"
-VERSION = "1.2.0"   # 發佈新版請用 release.py 更新
+VERSION = "1.2.1"   # 發佈新版請用 release.py 更新
 IS_WIN = sys.platform == "win32"
 IS_64 = ctypes.sizeof(ctypes.c_void_p) == 8
 

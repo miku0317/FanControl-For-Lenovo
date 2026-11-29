@@ -1,0 +1,30 @@
+"""從 CHANGELOG.md 取出指定版本的內容，加上下載說明，寫成 GitHub Release 說明。
+
+用法：python release_notes.py 1.2.1 notes.md
+"""
+import re
+import sys
+
+version, out = sys.argv[1], sys.argv[2]
+with open("CHANGELOG.md", encoding="utf-8") as f:
+    log = f.read()
+m = re.search(rf"^## v{re.escape(version)}\b[^\n]*\n(.*?)(?=^## |\Z)", log, re.M | re.S)
+changes = m.group(1).strip() if m else "（CHANGELOG 中沒有這個版本的紀錄）"
+
+notes = f"""## 更新內容
+
+{changes}
+
+## 下載與安裝
+
+1. 下載下方的 **FanControl.zip** 並解壓縮（或只下載 **FanControl.exe**）。
+2. 下載 [InpOut32/64](https://www.highrez.co.uk/downloads/inpout32/)，把 `x64` 資料夾裡的 `inpoutx64.dll` 放到 `FanControl.exe` 同一個資料夾。
+3. 執行 `FanControl.exe`，同意系統管理員權限要求。
+
+風扇控制只支援 **Lenovo ThinkPad**；其他機種會自動改為只監控。沒有 `inpoutx64.dll` 時也只能監控。
+
+> PyInstaller 打包的 exe 偶爾會被 Windows Defender / SmartScreen 誤判，出現「Windows 已保護您的電腦」時，按「其他資訊 → 仍要執行」。
+"""
+with open(out, "w", encoding="utf-8") as f:
+    f.write(notes)
+print(notes)

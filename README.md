@@ -2,6 +2,17 @@
 
 Lenovo ThinkPad 的風扇控制與系統監控程式（Windows 10 / 11，圖形介面）。
 
+[![最新版本](https://img.shields.io/github/v/release/miku0317/fancontrol-for-lenovo?label=%E6%9C%80%E6%96%B0%E7%89%88%E6%9C%AC&style=for-the-badge)](https://github.com/miku0317/fancontrol-for-lenovo/releases/latest)
+[![下載 FanControl.zip](https://img.shields.io/badge/%E4%B8%8B%E8%BC%89-FanControl.zip-e2231a?style=for-the-badge&logo=windows)](https://github.com/miku0317/fancontrol-for-lenovo/releases/latest/download/FanControl.zip)
+
+## ⬇ 快速下載
+
+- **[下載最新版 FanControl.zip](https://github.com/miku0317/fancontrol-for-lenovo/releases/latest/download/FanControl.zip)**（exe + 說明文件，建議）
+- [只下載 FanControl.exe](https://github.com/miku0317/fancontrol-for-lenovo/releases/latest/download/FanControl.exe)
+- [所有版本與更新說明](https://github.com/miku0317/fancontrol-for-lenovo/releases)
+
+下載後還需要 [inpoutx64.dll](https://www.highrez.co.uk/downloads/inpout32/)（放在 exe 同一個資料夾）才能控制風扇，詳見下方「安裝」。
+
 ![FanControl 介面](screenshot.png)
 
 ## 支援機型
@@ -58,6 +69,8 @@ Lenovo ThinkPad 的風扇控制與系統監控程式（Windows 10 / 11，圖形�
 3. 雙擊 `run.bat`（或 `python fancontrol.py`），同意 UAC 的系統管理員權限要求。
 
 > 如果沒有放 DLL，或沒有系統管理員權限，程式仍會啟動，但只有**監控**功能（CPU 溫度改由 ACPI 熱區讀取），風扇控制會停用。
+
+> 不想安裝 Python？直接從上方「快速下載」取得已打包好的 `FanControl.exe`。
 
 ### 打包成 exe（選用）
 
@@ -120,6 +133,8 @@ python release.py patch "修正 xxx"
 ```bash
 python release.py minor "新增 xxx" "改善 yyy"
 ```
+
+推送到 `main` 後，GitHub Actions 會自動打包 exe 並建立該版本的 Release（含標籤），「快速下載」連結就會指向新版本。進度可在 GitHub 的 *Actions* 分頁查看。
 
 `patch` 是 1.1.0 → 1.1.1，`minor` 是 → 1.2.0，`major` 是 → 2.0.0，也可以直接寫版本號，例如 `1.4.2`。加上 `--no-push` 則只在本機 commit，不推送。
 

@@ -1,5 +1,10 @@
 # 更新紀錄
 
+## v1.2.1 — 2026-11-29
+
+- 新增快速下載：README 提供「下載最新版」連結與徽章
+- 新增 GitHub Actions：版本號變更後自動打包 FanControl.exe 並建立 Release（含版本標籤）
+
 ## v1.2.0 — 2026-11-29
 
 - 支援所有 Lenovo ThinkPad 機種（不再限定 T430）
