@@ -25,8 +25,10 @@ jobs:
         shell: bash
     env:
       GH_TOKEN: ${{ github.token }}
+      PYTHONUTF8: "1"              # Windows 主控台預設不是 UTF-8，避免中文輸出錯誤
+      PYTHONIOENCODING: utf-8
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: 讀取版本號
         id: ver
@@ -41,7 +43,7 @@ jobs:
             echo "準備發佈 v$v"
           fi
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         if: steps.ver.outputs.exists == 'false'
         with:
           python-version: "3.12"

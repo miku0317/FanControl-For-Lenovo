@@ -27,4 +27,4 @@ notes = f"""## 更新內容
 """
 with open(out, "w", encoding="utf-8") as f:
     f.write(notes)
-print(notes)
+print(f"已寫入 {out}".encode("ascii", "replace").decode())
