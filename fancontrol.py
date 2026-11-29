@@ -43,7 +43,7 @@ from tkinter import font as tkfont
 from tkinter import messagebox
 
 APP_NAME = "FanControl"
-VERSION = "1.3.0"   # 發佈新版請用 release.py 更新
+VERSION = "1.4.0"   # 發佈新版請用 release.py 更新
 IS_WIN = sys.platform == "win32"
 IS_64 = ctypes.sizeof(ctypes.c_void_p) == 8
 
@@ -1018,6 +1018,65 @@ def hex_to_colorref(h):
     return int(h[1:3], 16) | int(h[3:5], 16) << 8 | int(h[5:7], 16) << 16
 
 
+def windows_light_taskbar():
+    """Windows 工作列是否為淺色主題（SystemUsesLightTheme）。"""
+    if not IS_WIN:
+        return False
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER,
+                            r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize") as k:
+            return bool(winreg.QueryValueEx(k, "SystemUsesLightTheme")[0])
+    except OSError:
+        return False
+
+
+# 淺色工作列上，換成較深的同色系，維持對比
+_LIGHT_TASKBAR_COLORS = {"#3fb950": "#1a7f37", "#d29922": "#9a6700",
+                         "#f0883e": "#bc4c00", "#f85149": "#cf222e", "#8b93a1": "#57606a"}
+
+
+def tray_text_rgb(color, light):
+    if light:
+        color = _LIGHT_TASKBAR_COLORS.get(color.lower(), color)
+    return int(color[1:3], 16), int(color[3:5], 16), int(color[5:7], 16)
+
+
+def fit_reference(text):
+    """決定字級用的參考字串：數字與 '-' 都換成最寬的 '8'。"""
+    return "".join("8" if c.isdigit() or c == "-" else c for c in text)
+
+
+def ink_bbox(mask, w):
+    """灰階遮罩中有墨水的範圍 (x0, y0, x1, y1)，x1/y1 不含；全空回傳 None。"""
+    h = len(mask) // w
+    rows = [y for y in range(h) if any(mask[y * w:(y + 1) * w])]
+    if not rows:
+        return None
+    cols = [x for x in range(w) if any(mask[x::w])]
+    return cols[0], rows[0], cols[-1] + 1, rows[-1] + 1
+
+
+def compose_icon_pixels(mask, w, size, bbox, rgb):
+    """把遮罩中 bbox 範圍置中貼到 size×size 的 BGRA 圖示：顏色固定，亮度當透明度。"""
+    out = bytearray(size * size * 4)
+    if bbox is None:
+        return out
+    x0, y0, x1, y1 = bbox
+    bw, bh = min(x1 - x0, size), min(y1 - y0, size)
+    ox, oy = (size - bw) // 2, (size - bh) // 2
+    r, g, b = rgb
+    for y in range(bh):
+        src = (y0 + y) * w + x0
+        dst = ((oy + y) * size + ox) * 4
+        for x in range(bw):
+            a = mask[src + x]
+            if a:
+                out[dst:dst + 4] = bytes((b, g, r, a))
+            dst += 4
+    return out
+
+
 WM_APP = 0x8000
 NIM_ADD, NIM_MODIFY, NIM_DELETE = 0, 1, 2
 NIF_MESSAGE, NIF_ICON, NIF_TIP, NIF_INFO = 0x1, 0x2, 0x4, 0x10
@@ -1159,39 +1218,66 @@ class TrayIcon(threading.Thread):
         if self.hicon:
             self.u.DestroyIcon(self.hicon)
 
+    # ---- 圖示繪製：去背、只有數字（類似 Core Temp） ----
+    def _dib(self, dc_ref, w, h):
+        bmi = BITMAPINFO()
+        hd = bmi.bmiHeader
+        hd.biSize, hd.biWidth, hd.biHeight = ctypes.sizeof(BITMAPINFOHEADER), w, -h
+        hd.biPlanes, hd.biBitCount = 1, 32
+        bits = c_void_p()
+        bmp = self.g.CreateDIBSection(dc_ref, ctypes.byref(bmi), 0, ctypes.byref(bits), None, 0)
+        return bmp, bits.value
+
+    def _render_glyphs(self, dc, bits, scratch, text, fh):
+        """在 scratch×scratch 的黑底畫布上以白色畫字，回傳灰階遮罩（bytes，每像素 1 byte）。"""
+        g = self.g
+        ctypes.memset(bits, 0, scratch * scratch * 4)
+        font = g.CreateFontW(-fh, 0, 0, 0, 700, 0, 0, 0, 1, 0, 0, 4, 0, "Segoe UI")  # 4 = 灰階反鋸齒
+        old = g.SelectObject(dc, font)
+        rc = RECT(1, 1, scratch, scratch)
+        self.u.DrawTextW(dc, text, -1, ctypes.byref(rc), 0x20 | 0x100)  # 單行、不裁切
+        g.SelectObject(dc, old)
+        g.DeleteObject(font)
+        return ctypes.string_at(bits, scratch * scratch * 4)[2::4]   # 取 R 通道當亮度
+
     def _make_icon(self, text, color):
         u, g = self.u, self.g
         size = u.GetSystemMetrics(49) or 16          # SM_CXSMICON（已含 DPI 縮放）
+        rgb = tray_text_rgb(color, windows_light_taskbar())
+        scratch = size * 3
         sdc = u.GetDC(None)
         dc = g.CreateCompatibleDC(sdc)
-        bmi = BITMAPINFO()
-        h = bmi.bmiHeader
-        h.biSize, h.biWidth, h.biHeight = ctypes.sizeof(BITMAPINFOHEADER), size, -size
-        h.biPlanes, h.biBitCount = 1, 32
-        bits = c_void_p()
-        color_bmp = g.CreateDIBSection(sdc, ctypes.byref(bmi), 0, ctypes.byref(bits), None, 0)
-        mask_buf = ctypes.create_string_buffer(((size + 15) // 16) * 2 * size)
-        mask_bmp = g.CreateBitmap(size, size, 1, 1, mask_buf)
-        old_bmp = g.SelectObject(dc, color_bmp)
-        brush = g.CreateSolidBrush(hex_to_colorref(color))
-        rc = RECT(0, 0, size, size)
-        u.FillRect(dc, ctypes.byref(rc), brush)
-        fh = int(size * (0.62 if len(text) > 2 else 0.82))
-        font = g.CreateFontW(-fh, 0, 0, 0, 700, 0, 0, 0, 1, 0, 0, 4, 0, "Segoe UI")
-        old_font = g.SelectObject(dc, font)
+        sbmp, sbits = self._dib(sdc, scratch, scratch)
+        old_bmp = g.SelectObject(dc, sbmp)
         g.SetBkMode(dc, 1)                           # TRANSPARENT
-        g.SetTextColor(dc, 0x000000)
-        u.DrawTextW(dc, text, -1, ctypes.byref(rc), 0x25)   # 置中、單行
-        g.SelectObject(dc, old_font)
+        g.SetTextColor(dc, 0xFFFFFF)
+
+        # 以最寬的參考字串（"88"、"888"）找出能塞進 size×size 的最大字級並快取，
+        # 讓同樣位數的溫度字體大小一致，不會隨數字跳動
+        ref = fit_reference(text)
+        cache = self.__dict__.setdefault("_font_cache", {})
+        fh = cache.get((size, ref))
+        if fh is None:
+            for fh in range(size * 2, 5, -1):
+                bb = ink_bbox(self._render_glyphs(dc, sbits, scratch, ref, fh), scratch)
+                if bb is None or (bb[2] - bb[0] <= size and bb[3] - bb[1] <= size):
+                    break
+            cache[(size, ref)] = fh
+        mask = self._render_glyphs(dc, sbits, scratch, text, fh)
+        bbox = ink_bbox(mask, scratch)
+
         g.SelectObject(dc, old_bmp)
-        if bits.value:                               # GDI 不寫 alpha，補成不透明
-            px = (ctypes.c_uint8 * (size * size * 4)).from_address(bits.value)
-            for i in range(3, size * size * 4, 4):
-                px[i] = 255
-        ii = ICONINFO(1, 0, 0, mask_bmp, color_bmp)
+        g.DeleteObject(sbmp)
+
+        cbmp, cbits = self._dib(sdc, size, size)
+        pixels = compose_icon_pixels(mask, scratch, size, bbox, rgb)
+        ctypes.memmove(cbits, bytes(pixels), len(pixels))
+        mask_buf = ctypes.create_string_buffer(((size + 15) // 16) * 2 * size)
+        mbmp = g.CreateBitmap(size, size, 1, 1, mask_buf)
+        ii = ICONINFO(1, 0, 0, mbmp, cbmp)
         hicon = u.CreateIconIndirect(ctypes.byref(ii))
-        for obj in (font, brush, color_bmp, mask_bmp):
-            g.DeleteObject(obj)
+        g.DeleteObject(cbmp)
+        g.DeleteObject(mbmp)
         g.DeleteDC(dc)
         u.ReleaseDC(None, sdc)
         return hicon
