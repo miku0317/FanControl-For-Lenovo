@@ -124,21 +124,6 @@ Lenovo ThinkPad 的風扇控制與系統監控程式（Windows 10 / 11，圖形�
 - 如果程式被強制結束（例如工作管理員結束），風扇會停在最後設定的等級，直到重新開啟本程式、切回 BIOS 模式，或重新開機。
 - 測試介面：在非 Windows 系統，或加上 `--demo` 參數執行時，會以模擬資料執行。
 
-## 發佈新版本
-
-版本號寫在 `fancontrol.py` 的 `VERSION`，更新紀錄在 [CHANGELOG.md](CHANGELOG.md)。用 `release.py` 一次完成更新版本號、寫入 CHANGELOG、git commit、建立 `vX.Y.Z` 標籤並推送到 GitHub：
-
-```bash
-python release.py patch "修正 xxx"
-```
-
-```bash
-python release.py minor "新增 xxx" "改善 yyy"
-```
-
-推送到 `main` 後，GitHub Actions 會自動打包 exe 並建立該版本的 Release（含標籤），「快速下載」連結就會指向新版本。進度可在 GitHub 的 *Actions* 分頁查看。
-
-`patch` 是 1.1.0 → 1.1.1，`minor` 是 → 1.2.0，`major` 是 → 2.0.0，也可以直接寫版本號，例如 `1.4.2`。加上 `--no-push` 則只在本機 commit，不推送。
 
 ## 檔案
 
