@@ -43,7 +43,7 @@ from tkinter import font as tkfont
 from tkinter import messagebox
 
 APP_NAME = "FanControl"
-VERSION = "1.4.0"   # 發佈新版請用 release.py 更新
+VERSION = "1.5.0"   # 發佈新版請用 release.py 更新
 IS_WIN = sys.platform == "win32"
 IS_64 = ctypes.sizeof(ctypes.c_void_p) == 8
 
@@ -444,6 +444,16 @@ class ECHardware:
     def write_fan(self, raw):
         self.ec.write(FAN_REG, raw)
 
+    def read_raw(self, addrs):
+        """診斷用：唯讀讀取 EC 位址的原始值。"""
+        out = {}
+        for a in addrs:
+            try:
+                out[a] = self.ec.read(a)
+            except ECError:
+                out[a] = None
+        return out
+
     def close(self):
         try:
             self.ec.write(FAN_REG, FAN_AUTO)
@@ -543,6 +553,10 @@ class DemoHardware:
 
     def write_fan(self, raw):
         self.reg = raw
+
+    def read_raw(self, addrs):
+        temps = self.read_temps()
+        return {a: (temps[a - 0x78] or 0) if 0x78 <= a <= 0x7F else 0 for a in addrs}
 
     def close(self):
         self.reg = FAN_AUTO
@@ -653,6 +667,7 @@ class WinBatteryReader:
         self.invalid = c_void_p(-1).value
         self.devs = []
         self.last_enum = 0.0
+        self.lock = threading.RLock()
 
     # ---- 列舉 ----
     def _enumerate(self):
@@ -705,17 +720,43 @@ class WinBatteryReader:
 
     # ---- 讀取 ----
     def read(self):
-        if not self.devs or time.monotonic() - self.last_enum > 60:
-            self._enumerate()
-        result = []
-        for d in self.devs:
-            try:
-                b = self._read_one(d)
-                if b:
-                    result.append(b)
-            except OSError:
-                d["tag"] = None
-        return result
+        with self.lock:
+            if not self.devs or time.monotonic() - self.last_enum > 60:
+                self._enumerate()
+            result = []
+            for d in self.devs:
+                try:
+                    b = self._read_one(d)
+                    if b:
+                        result.append(b)
+                except OSError:
+                    d["tag"] = None
+            return result
+
+    def probe_temperature(self):
+        """診斷用：直接向每顆電池詢問溫度（BatteryTemperature），回傳說明文字。"""
+        lines = []
+        with self.lock:
+            if not self.devs:
+                self._enumerate()
+            if not self.devs:
+                return ["找不到電池裝置"]
+            for i, d in enumerate(self.devs, 1):
+                try:
+                    if d["tag"] is None:
+                        wait, tag = u32(0), u32(0)
+                        self._ioctl(d["handle"], IOCTL_BATTERY_QUERY_TAG, wait, tag)
+                        d["tag"] = tag.value or None
+                    if d["tag"] is None:
+                        lines.append(f"電池 {i}：沒有裝電池")
+                        continue
+                    st = d.get("static") or {}
+                    who = " ".join(x for x in (st.get("maker"), st.get("name")) if x) or "?"
+                    raw = self._query(d, BI_TEMPERATURE, u32()).value
+                    lines.append(f"電池 {i}（{who}）：原始值 {raw} → {raw / 10 - 273.15:.1f}°C")
+                except OSError as e:
+                    lines.append(f"電池 {i}：不支援（錯誤 {getattr(e, 'winerror', '')}：{e.strerror}）")
+        return lines
 
     def _read_one(self, d):
         h = d["handle"]
@@ -769,12 +810,16 @@ class WinBatteryReader:
         return b
 
     def close(self):
-        for d in self.devs:
-            self.k32.CloseHandle(d["handle"])
-        self.devs = []
+        with self.lock:
+            for d in self.devs:
+                self.k32.CloseHandle(d["handle"])
+            self.devs = []
 
 
 class DemoBattery:
+    def probe_temperature(self):
+        return ["電池 1（SANYO 45N1001）：不支援（模擬資料）"]
+
     def __init__(self):
         self.cap = 41000.0
         self.t = time.monotonic()
@@ -788,6 +833,154 @@ class DemoBattery:
                  "cycles": 312, "name": "45N1001", "maker": "SANYO",
                  "state": BATTERY_DISCHARGING, "capacity": int(self.cap),
                  "voltage": 11420, "rate": int(rate), "temp": None}]
+
+
+# ════════════════════════════════════════════════════════════════════
+#  電池溫度診斷（全部唯讀）
+# ════════════════════════════════════════════════════════════════════
+# 掃描 WMI：root/wmi 與 root/cimv2 中和電池有關的類別，以及所有 Lenovo / ThinkPad 命名空間；
+# 另外列出 Lenovo 相關的服務與裝置，用來判斷 Lenovo 軟體從哪裡讀取電池溫度。
+_WMI_DIAG_PS = r"""
+$ErrorActionPreference = 'SilentlyContinue'
+[Console]::OutputEncoding = [Text.Encoding]::UTF8
+$targets = @(
+  @{ ns = 'root/wmi';   match = 'batt|lenovo|thinkpad|ibm' },
+  @{ ns = 'root/cimv2'; match = 'batt' }
+)
+Get-CimInstance -Namespace root -ClassName __NAMESPACE |
+  Where-Object { $_.Name -match 'lenovo|thinkpad|ibm' } |
+  ForEach-Object { $targets += @{ ns = "root/$($_.Name)"; match = '.' } }
+$classes = @()
+foreach ($t in $targets) {
+  $list = Get-CimClass -Namespace $t.ns | Where-Object {
+    $_.CimClassName -notmatch '^(__|CIM_|MSFT_|Win32_Perf)' -and $_.CimClassName -match $t.match }
+  foreach ($c in ($list | Select-Object -First 80)) {
+    $item = [ordered]@{ ns = $t.ns; class = $c.CimClassName;
+                        props = @($c.CimClassProperties.Name); instances = @() }
+    $inst = Get-CimInstance -Namespace $t.ns -ClassName $c.CimClassName -OperationTimeoutSec 5
+    foreach ($i in ($inst | Select-Object -First 4)) {
+      $h = [ordered]@{}
+      foreach ($p in $i.CimInstanceProperties) {
+        if ($null -ne $p.Value) { $v = "$($p.Value)"; if ($v.Length -lt 160) { $h[$p.Name] = $v } }
+      }
+      $item.instances += $h
+    }
+    $classes += $item
+  }
+}
+$services = @(Get-Service | Where-Object {
+  $_.Name -match 'lenovo|ibmpm|tppwr|pwmif|imcontroller|tpfan|thinkpad' -or
+  $_.DisplayName -match 'lenovo|thinkpad|power manager' } |
+  ForEach-Object { "$($_.Name) | $($_.DisplayName) | $($_.Status)" })
+$devices = @(Get-PnpDevice -PresentOnly | Where-Object {
+  $_.FriendlyName -match 'lenovo|thinkpad|ibm|battery|batter|power' } |
+  ForEach-Object { "$($_.Class) | $($_.FriendlyName) | $($_.InstanceId)" })
+[ordered]@{ targets = @($targets | ForEach-Object { $_.ns }); classes = $classes;
+            services = $services; devices = $devices } | ConvertTo-Json -Depth 6 -Compress
+"""
+
+
+def wmi_battery_diag():
+    """執行 WMI 掃描，回傳 (文字行列表, 找到的溫度候選列表)。"""
+    if not IS_WIN:
+        return ["（非 Windows，略過 WMI 掃描）"], []
+    import base64
+    enc = base64.b64encode(_WMI_DIAG_PS.encode("utf-16-le")).decode()
+    try:
+        r = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy",
+                            "Bypass", "-EncodedCommand", enc], capture_output=True,
+                           timeout=180, creationflags=0x08000000)
+        data = json.loads(r.stdout.decode("utf-8", "replace").strip() or "{}")
+    except Exception as e:  # noqa: BLE001
+        return [f"WMI 掃描失敗：{e}"], []
+    lines, hits = [], []
+    lines.append("掃描的命名空間：" + ", ".join(_as_list(data.get("targets"))))
+    for c in _as_list(data.get("classes")):
+        props = _as_list(c.get("props"))
+        temp_props = [p for p in props if "temp" in str(p).lower()]
+        mark = "★ " if temp_props else "  "
+        insts = _as_list(c.get("instances"))
+        lines.append(f"{mark}{c.get('ns')}:{c.get('class')}（{len(insts)} 筆）")
+        if temp_props:
+            lines.append(f"      溫度相關屬性：{', '.join(temp_props)}")
+        for n, inst in enumerate(insts, 1):
+            if not isinstance(inst, dict) or not inst:
+                continue
+            kv = ", ".join(f"{k}={v}" for k, v in inst.items() if k not in ("PSComputerName",))
+            lines.append(f"      [{n}] {kv[:600]}")
+            for p in temp_props:
+                if p in inst:
+                    hits.append(f"{c.get('ns')}:{c.get('class')}.{p} = {inst[p]}")
+    lines.append("")
+    lines.append("Lenovo 相關服務：")
+    lines += ["  " + x for x in _as_list(data.get("services"))] or ["  （無）"]
+    lines.append("相關裝置：")
+    lines += ["  " + x for x in _as_list(data.get("devices"))] or ["  （無）"]
+    return lines, hits
+
+
+def _as_list(v):
+    if v is None:
+        return []
+    return v if isinstance(v, list) else [v]
+
+
+def run_battery_diag(hw, battery, cfg):
+    """產生電池溫度診斷報告（純讀取，不寫入任何硬體）。"""
+    info = detect_model()
+    out = [f"{APP_NAME} v{VERSION} 電池溫度診斷",
+           f"時間：{time.strftime('%Y-%m-%d %H:%M:%S')}",
+           f"機型：{model_name(info)}（{info.get('maker')} / {info.get('product')} / "
+           f"{info.get('version')} / {info.get('family')}）",
+           f"Windows：{sys.getwindowsversion().build if IS_WIN else sys.platform}",
+           f"EC 存取：{hw.name}", ""]
+
+    out.append("【1】Windows 電池驅動（IOCTL BatteryTemperature）")
+    if battery and hasattr(battery, "probe_temperature"):
+        out += ["  " + x for x in battery.probe_temperature()]
+    else:
+        out.append("  （無法使用）")
+    out.append("")
+
+    out.append("【2】EC 溫度感測器（唯讀；目前電池溫度設定讀 "
+               f"0x{cfg['battery_temp_ec_reg']:02X}）")
+    if hasattr(hw, "read_raw"):
+        raw = hw.read_raw(list(range(0x78, 0x80)) + list(range(0xC0, 0xC8)))
+        for base in (0x78, 0xC0):
+            vals = [raw.get(a) for a in range(base, base + 8)]
+            out.append("  " + "  ".join(
+                f"{base + i:02X}:{'??' if v is None else f'{v:3d}'}" for i, v in enumerate(vals)))
+        out.append("  （0 或 128 以上通常代表沒有該感測器）")
+    else:
+        out.append("  （EC 未連線，略過）")
+    out.append("")
+
+    out.append("【3】WMI 掃描（★ = 有溫度相關屬性）")
+    lines, hits = wmi_battery_diag()
+    out += ["  " + x for x in lines]
+    out.append("")
+    out.append("【結果】")
+    if hits:
+        out.append("  找到可能的電池溫度來源：")
+        out += ["   - " + h for h in hits]
+    else:
+        out.append("  WMI 中沒有找到電池溫度。")
+    out.append("")
+    out.append("請把這份報告（或 battery_diag.txt）提供給開發者，以便加入你機型的電池溫度讀取方式。")
+    return "\n".join(out)
+
+
+def save_diag_report(text):
+    for d in (app_dir(), os.path.join(os.path.expanduser("~"), "Documents"),
+              os.path.expanduser("~")):
+        path = os.path.join(d, "battery_diag.txt")
+        try:
+            with open(path, "w", encoding="utf-8-sig") as f:
+                f.write(text)
+            return path
+        except OSError:
+            continue
+    return None
 
 
 # ════════════════════════════════════════════════════════════════════
@@ -1447,6 +1640,11 @@ class Card(tk.Frame):
         self._color = FG
         self.bar.bind("<Configure>", lambda e: self._draw_bar())
 
+    def on_click(self, callback):
+        for w in [self] + list(self.winfo_children()):
+            w.bind("<Button-1>", lambda e: callback())
+            w.config(cursor="hand2")
+
     def set(self, value, sub="", color=FG, frac=None):
         self.value.config(text=value, fg=color)
         self.sub.config(text=sub)
@@ -1582,6 +1780,7 @@ class App:
             c = Card(grid, title, self, mono=mono)
             c.grid(row=i // 4, column=i % 4, sticky="nsew", padx=self.px(4), pady=self.px(4))
             self.cards[key] = c
+        self.cards["btemp"].on_click(self.open_battery_diag)
         for col in range(4):
             grid.columnconfigure(col, weight=1, uniform="c")
 
@@ -1942,7 +2141,7 @@ class App:
             for k in ("bat", "health", "rate"):
                 c[k].set("--", "未偵測到電池", MUTED)
             bt = s.get("bat_ec_temp")
-            c["btemp"].set("--" if bt is None else f"{bt}°C", "", temp_color(bt))
+            c["btemp"].set("--" if bt is None else f"{bt}°C", "點此執行電池溫度診斷", temp_color(bt))
             return
         b = bats[0]
         extra = f"（共 {len(bats)} 顆，顯示第 1 顆）" if len(bats) > 1 else ""
@@ -1989,10 +2188,10 @@ class App:
         if bt is None:
             bt, src = s.get("bat_ec_temp"), f"EC 0x{self.cfg['battery_temp_ec_reg']:02X}"
         if bt is None:
-            c["btemp"].set("--", "此電池/驅動未提供溫度\n（可在設定檔指定 EC 感測器）", MUTED)
+            c["btemp"].set("--", "此電池/驅動未提供溫度\n▶ 點此執行電池溫度診斷", MUTED)
         else:
             bt = round(bt)
-            c["btemp"].set(f"{bt}°C", f"來源：{src}", temp_color(bt + 15),
+            c["btemp"].set(f"{bt}°C", f"來源：{src}\n點此執行電池溫度診斷", temp_color(bt + 15),
                            bt / 60)
 
         v = b.get("voltage")
@@ -2007,6 +2206,71 @@ class App:
             c["rate"].set(f"{w:+.1f} W", f"{kind} · {volt}{amps}", col, min(1, abs(w) / 65))
 
     # ---------------- 結束 ----------------
+    # ---------------- 電池溫度診斷 ----------------
+    def open_battery_diag(self):
+        win = getattr(self, "_diag_win", None)
+        if win is not None and win.winfo_exists():
+            win.deiconify()
+            win.lift()
+            return
+        win = self._diag_win = tk.Toplevel(self.root, bg=BG)
+        win.title(f"{APP_NAME} — 電池溫度診斷")
+        win.geometry(f"{self.px(780)}x{self.px(540)}")
+        tk.Label(win, text="讀取所有可能的電池溫度來源（全部唯讀，不會寫入硬體）。"
+                           "完成後請把報告提供給開發者。",
+                 bg=BG, fg=MUTED, font=(self.font, 9), anchor="w", justify="left",
+                 wraplength=self.px(740)).pack(fill="x", padx=self.px(12), pady=(self.px(10), 0))
+        body = tk.Frame(win, bg=BG)
+        body.pack(fill="both", expand=True, padx=self.px(12), pady=self.px(8))
+        sb = tk.Scrollbar(body)
+        sb.pack(side="right", fill="y")
+        txt = tk.Text(body, bg=CARD, fg=FG, insertbackground=FG, font=(self.mono, 9),
+                      relief="flat", wrap="word", yscrollcommand=sb.set,
+                      padx=self.px(8), pady=self.px(6))
+        txt.pack(side="left", fill="both", expand=True)
+        sb.config(command=txt.yview)
+        txt.insert("1.0", "正在讀取，約需 10–60 秒…")
+        txt.config(state="disabled")
+        bar = tk.Frame(win, bg=BG)
+        bar.pack(fill="x", padx=self.px(12), pady=(0, self.px(10)))
+        status = tk.Label(bar, text="", bg=BG, fg=MUTED, font=(self.font, 9), anchor="w")
+        status.pack(side="left", fill="x", expand=True)
+        self._button(bar, "關閉", win.destroy).pack(side="right")
+        copy_btn = self._button(bar, "複製報告", lambda: self._copy_text(report["text"], status))
+        copy_btn.pack(side="right", padx=self.px(6))
+        copy_btn.config(state="disabled")
+        report = {"text": None, "path": None}
+
+        def worker():
+            try:
+                text = run_battery_diag(self.hw, self.monitor.battery, self.cfg)
+            except Exception as e:  # noqa: BLE001
+                text = f"診斷失敗：{e}"
+            report["path"] = save_diag_report(text)
+            report["text"] = text
+
+        def poll():
+            if not win.winfo_exists():
+                return
+            if report["text"] is None:
+                win.after(300, poll)
+                return
+            txt.config(state="normal")
+            txt.delete("1.0", "end")
+            txt.insert("1.0", report["text"])
+            txt.config(state="disabled")
+            copy_btn.config(state="normal")
+            status.config(text=f"已儲存：{report['path']}" if report["path"] else "（無法儲存檔案）")
+
+        threading.Thread(target=worker, daemon=True).start()
+        poll()
+
+    def _copy_text(self, text, status):
+        if text:
+            self.root.clipboard_clear()
+            self.root.clipboard_append(text)
+            status.config(text="已複製到剪貼簿")
+
     def on_close(self):
         if self.tray and self.cfg["close_to_tray"]:
             self.hide_to_tray()
