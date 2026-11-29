@@ -43,7 +43,7 @@ from tkinter import font as tkfont
 from tkinter import messagebox
 
 APP_NAME = "FanControl"
-VERSION = "1.7.0"   # 發佈新版請用 release.py 更新
+VERSION = "1.8.0"   # 發佈新版請用 release.py 更新
 IS_WIN = sys.platform == "win32"
 IS_64 = ctypes.sizeof(ctypes.c_void_p) == 8
 
@@ -96,6 +96,26 @@ def relaunch_as_admin():
 # ════════════════════════════════════════════════════════════════════
 #  設定檔
 # ════════════════════════════════════════════════════════════════════
+# 智慧曲線預設組合：[溫度°C, 等級]；等級 8 = 全速
+PRESETS = {
+    "quiet":       ("安靜", [[0, 0], [50, 1], [60, 2], [68, 3], [74, 4], [78, 5], [82, 7], [86, 8]]),
+    "balanced":    ("平衡", [[0, 1], [50, 2], [58, 3], [65, 4], [70, 5], [75, 7], [80, 8]]),
+    "performance": ("效能", [[0, 2], [45, 3], [52, 4], [58, 5], [64, 6], [70, 7], [76, 8]]),
+}
+
+
+def preset_of(curve):
+    """目前曲線對應的預設組合；手動修改過則回傳 "custom"。"""
+    for key, (_, pts) in PRESETS.items():
+        if [list(p) for p in curve] == pts:
+            return key
+    return "custom"
+
+
+def preset_label(key):
+    return PRESETS[key][0] if key in PRESETS else "自訂"
+
+
 DEFAULT_CONFIG = {
     "mode": "bios",              # bios | smart | manual
     "manual_level": 3,           # 0–7，8 = 全速
@@ -111,6 +131,8 @@ DEFAULT_CONFIG = {
     "force_ec": False,           # 非 ThinkPad 也強制啟用 EC（風險自負）
     "battery_ec_page": True,     # 從 ThinkPad EC 電池資料頁讀取電池溫度與循環次數
     "smoothing": 5,              # 智慧曲線使用最近 N 秒的平均溫度（0 = 不平滑）
+    "fan_fault_check": True,     # 指定等級 ≥1 但轉速持續為 0 時，判定風扇可能故障
+    "fan_fault_seconds": 15,
 }
 
 
@@ -144,9 +166,10 @@ def load_config():
     cfg["critical_temp"] = int(min(100, max(60, int(cfg["critical_temp"]))))
     cfg["poll_interval"] = float(min(5.0, max(0.5, float(cfg["poll_interval"]))))
     cfg["smoothing"] = int(min(30, max(0, int(cfg["smoothing"]))))
+    cfg["fan_fault_seconds"] = int(min(120, max(5, int(cfg["fan_fault_seconds"]))))
     cfg["battery_temp_ec_reg"] = int(cfg["battery_temp_ec_reg"]) & 0xFF
     for k in ("minimize_to_tray", "close_to_tray", "start_minimized", "force_ec",
-              "battery_ec_page"):
+              "battery_ec_page", "fan_fault_check"):
         cfg[k] = bool(cfg[k])
     return cfg
 
@@ -1095,6 +1118,8 @@ class FanController:
         self.status = ""
         self.history = deque()      # (時間, 溫度)，供溫度平滑使用
         self.smoothed = None
+        self.fault = False          # 風扇可能故障：交回 BIOS，直到使用者重新選擇模式
+        self.zero_since = None
 
     def smooth(self, temp, window):
         """記錄溫度並回傳最近 window 秒的平均（window = 0 時直接回傳原值）。"""
@@ -1111,6 +1136,8 @@ class FanController:
         with self.lock:
             self.cfg["mode"] = mode
             self.smart_level = None
+            self.fault = False      # 使用者重新選擇模式 = 重新嘗試
+            self.zero_since = None
 
     def set_manual(self, level):
         with self.lock:
@@ -1144,10 +1171,38 @@ class FanController:
         self.smart_level = lvl
         return lvl
 
-    def step(self, temp, fan_reg):
+    def check_fan_fault(self, rpm):
+        """上一輪指定了等級 ≥1，但轉速持續為 0 超過設定秒數 → 判定可能故障。"""
+        if (not self.cfg["fan_fault_check"] or self.fault or rpm is None
+                or self.target is None or self.target < 1 or rpm > 0):
+            self.zero_since = None
+            return False
+        now = time.monotonic()
+        if self.zero_since is None:
+            self.zero_since = now
+        elif now - self.zero_since >= self.cfg["fan_fault_seconds"]:
+            self.fault = True
+            self.fault_level = self.target
+            return True
+        return False
+
+    def step(self, temp, fan_reg, rpm=None):
         """由監控執行緒每輪呼叫一次。"""
         if not self.hw.can_control:
             self.target = None
+            return
+        self.check_fan_fault(rpm)
+        if self.fault:
+            self.target = None
+            self.emergency = False
+            self.status = (f"⚠ 風扇可能故障：指定{level_text(self.fault_level)}，但轉速持續為 0 超過 "
+                           f"{self.cfg['fan_fault_seconds']} 秒，已交回 BIOS 控制。"
+                           "請檢查風扇；重新選擇任一模式可再試一次。")
+            try:
+                if not fan_reg_matches(FAN_AUTO, fan_reg):
+                    self.hw.write_fan(FAN_AUTO)
+            except ECError:
+                pass
             return
         with self.lock:
             mode = self.cfg["mode"]
@@ -1191,7 +1246,8 @@ class FanController:
                 # 過熱保護用即時溫度；曲線用平均溫度，避免瞬間高溫讓風扇忽快忽慢
                 level = self._smart(self.smoothed, curve, hyst)
                 avg = f"（{window} 秒平均 {self.smoothed}°C）" if window else ""
-                self.status = f"智慧曲線：{temp}°C{avg} → {level_text(level)}"
+                self.status = (f"智慧曲線（{preset_label(preset_of(curve))}）："
+                               f"{temp}°C{avg} → {level_text(level)}")
             else:
                 level = manual
                 self.status = f"手動：{level_text(level)}"
@@ -1275,7 +1331,8 @@ class Monitor(threading.Thread):
             except ECError:
                 self._bat_ec = None
         snap["bat_ec"] = getattr(self, "_bat_ec", None) if self.cfg["battery_ec_page"] else None
-        self.controller.step(snap["cpu_temp"], reg)
+        self.controller.step(snap["cpu_temp"], reg, rpm)
+        snap["fan_fault"] = self.controller.fault
         snap["target"] = self.controller.target
         snap["status"] = self.controller.status
         snap["emergency"] = self.controller.emergency
@@ -1412,7 +1469,13 @@ class TrayIcon(threading.Thread):
     WM_TRAY = WM_APP + 1
     WM_REFRESH = WM_APP + 2
     WM_BALLOON = WM_APP + 3
-    MENU = ((2, "BIOS 自動", "bios"), (3, "智慧溫控曲線", "smart"), (4, "手動固定等級", "manual"))
+    # (選單 ID, 文字, 事件)
+    MENU = ((2, "BIOS 自動", ("mode", "bios")),
+            (5, "智慧溫控：安靜", ("preset", "quiet")),
+            (6, "智慧溫控：平衡", ("preset", "balanced")),
+            (7, "智慧溫控：效能", ("preset", "performance")),
+            (3, "智慧溫控：自訂曲線", ("preset", "custom")),
+            (4, "手動固定等級", ("mode", "manual")))
 
     def __init__(self, events):
         super().__init__(daemon=True)
@@ -1425,7 +1488,7 @@ class TrayIcon(threading.Thread):
         self.msg_taskbar = 0
         self._text, self._color, self._tip = "--", "#8b93a1", APP_NAME
         self._balloon = None
-        self._mode, self._can = "bios", True
+        self._mode, self._can, self._preset = "bios", True, "balanced"
 
     # ---- 給 Tk 執行緒呼叫（只送訊息，不直接碰視窗） ----
     def start_and_wait(self, timeout=3.0):
@@ -1445,9 +1508,9 @@ class TrayIcon(threading.Thread):
             self._balloon = (title, msg, warn)
         self._post(self.WM_BALLOON)
 
-    def set_menu_state(self, mode, can_control):
+    def set_menu_state(self, mode, can_control, preset="balanced"):
         with self.lock:
-            self._mode, self._can = mode, can_control
+            self._mode, self._can, self._preset = mode, can_control, preset
 
     def stop(self):
         if self.ok and self.hwnd:
@@ -1637,13 +1700,17 @@ class TrayIcon(threading.Thread):
     def _menu(self):
         u = self.u
         with self.lock:
-            mode, can = self._mode, self._can
+            mode, can, preset = self._mode, self._can, self._preset
         m = u.CreatePopupMenu()
         u.AppendMenuW(m, 0, 1, "顯示主視窗")
         u.SetMenuDefaultItem(m, 1, 0)
         u.AppendMenuW(m, 0x800, 0, None)             # 分隔線
-        for cid, label, val in self.MENU:
-            flags = (0x8 if val == mode else 0) | (0x1 if not can else 0)  # 勾選 / 停用
+        for cid, label, ev in self.MENU:
+            if ev == ("preset", "custom") and preset != "custom":
+                continue                             # 只有在使用自訂曲線時才顯示
+            checked = (ev == ("mode", mode) if ev[0] == "mode"
+                       else mode == "smart" and ev[1] == preset)
+            flags = (0x8 if checked else 0) | (0x1 if not can else 0)  # 勾選 / 停用
             u.AppendMenuW(m, flags, cid, label)
         u.AppendMenuW(m, 0x800, 0, None)
         u.AppendMenuW(m, 0, 9, "結束（風扇交回 BIOS）")
@@ -1658,9 +1725,9 @@ class TrayIcon(threading.Thread):
         elif cmd == 9:
             self.events.put(("exit",))
         else:
-            for cid, _, val in self.MENU:
+            for cid, _, ev in self.MENU:
                 if cmd == cid:
-                    self.events.put(("mode", val))
+                    self.events.put(ev if ev != ("preset", "custom") else ("mode", "smart"))
 
     def _proc(self, hwnd, msg, wp, lp):
         try:
@@ -1967,6 +2034,8 @@ class App:
             rb = self._radio(f, text, val)
             rb.pack(fill="x", padx=self.px(10))
             self.mode_widgets.append(rb)
+            if val == "smart":
+                self.smart_radio = rb
         row = tk.Frame(f, bg=CARD)
         row.pack(fill="x", padx=self.px(12), pady=(self.px(6), 0))
         tk.Label(row, text="手動等級", bg=CARD, fg=MUTED, font=(self.font, 9)).pack(side="left")
@@ -2001,10 +2070,13 @@ class App:
         g.columnconfigure(0, weight=1)
         btns = tk.Frame(f, bg=CARD)
         btns.pack(fill="x", padx=self.px(10), pady=self.px(8))
-        self.apply_btn = self._button(btns, "套用曲線", self.on_apply_curve, accent=True)
+        self.apply_btn = self._button(btns, "套用曲線", self.on_apply_curve)
         self.apply_btn.pack(side="left")
-        self.reset_btn = self._button(btns, "還原預設", self.on_reset_curve)
-        self.reset_btn.pack(side="left", padx=self.px(6))
+        self.preset_btns = {}
+        for i, (key, (label, _)) in enumerate(PRESETS.items()):
+            b = self._button(btns, label, lambda k=key: self.apply_preset(k))
+            b.pack(side="left", padx=(self.px(10) if i == 0 else self.px(3), 0))
+            self.preset_btns[key] = b
         sp = self._spin(btns, 0, 30, width=3, cmd=lambda: self.on_option("smoothing"))
         sp.bind("<Return>", lambda e: self.on_option("smoothing"))
         sp.bind("<FocusOut>", lambda e: self.on_option("smoothing"))
@@ -2012,11 +2084,13 @@ class App:
         sp.pack(side="right", padx=self.px(4))
         tk.Label(btns, text="溫度平滑", bg=CARD, fg=FG, font=(self.font, 9)).pack(side="right")
         self.smooth_spin = sp
-        tk.Label(f, text="留空的欄位會被忽略。等級越高越快；等級 0 = 風扇停止。",
-                 bg=CARD, fg=MUTED, font=(self.font, 8), anchor="w",
-                 justify="left").pack(fill="x", padx=self.px(12))
-        self.mode_widgets += self.curve_t + self.curve_l + [self.apply_btn, self.reset_btn,
-                                                            self.smooth_spin]
+        hint = tk.Label(f, text="安靜／平衡／效能為預設曲線，也可自行修改後按「套用曲線」。"
+                                "留空的欄位會被忽略；等級 0 = 風扇停止。",
+                        bg=CARD, fg=MUTED, font=(self.font, 8), anchor="w", justify="left")
+        hint.pack(fill="x", padx=self.px(12))
+        hint.bind("<Configure>", lambda e: hint.config(wraplength=max(100, e.width - 4)))
+        self.mode_widgets += (self.curve_t + self.curve_l + [self.apply_btn, self.smooth_spin]
+                              + list(self.preset_btns.values()))
 
     def build_safety_panel(self, parent):
         f = self.panel(parent, 2, "安全與設定")
@@ -2071,6 +2145,7 @@ class App:
         self.manual_scale.set(self.cfg["manual_level"])
         self.manual_label.config(text=level_text(self.cfg["manual_level"]))
         self.fill_curve(self.cfg["curve"])
+        self.update_preset_ui()
         for key, sp in self.opt_spins.items():
             sp.delete(0, "end")
             sp.insert(0, str(self.cfg[key]))
@@ -2129,10 +2204,26 @@ class App:
         self.controller.set_curve(curve)
         self.fill_curve(curve)
         self.set_mode("smart")
-        self.flash("已套用智慧曲線")
+        self.update_preset_ui()
+        self.flash(f"已套用智慧曲線（{preset_label(preset_of(curve))}）")
 
-    def on_reset_curve(self):
-        self.fill_curve(DEFAULT_CONFIG["curve"])
+    def apply_preset(self, key):
+        if key not in PRESETS:
+            return
+        curve = [list(p) for p in PRESETS[key][1]]
+        self.controller.set_curve(curve)
+        self.fill_curve(curve)
+        self.set_mode("smart")
+        self.update_preset_ui()
+        self.flash(f"已切換為「{PRESETS[key][0]}」模式")
+
+    def update_preset_ui(self):
+        cur = preset_of(self.cfg["curve"])
+        smart = self.cfg["mode"] == "smart"
+        for key, b in self.preset_btns.items():
+            on = smart and key == cur
+            b.config(bg=RED if on else CARD2, activebackground="#ff3b30" if on else LINE)
+        self.smart_radio.config(text=f"智慧溫控曲線（{preset_label(cur)}）")
 
     def on_option(self, key):
         sp = self.opt_spins[key]
@@ -2209,6 +2300,9 @@ class App:
                     self.show_window()
                 elif ev[0] == "mode":
                     self.set_mode(ev[1])
+                    self.update_preset_ui()
+                elif ev[0] == "preset":
+                    self.apply_preset(ev[1])
                 elif ev[0] == "exit":
                     self.quit_app()
                     return
@@ -2221,7 +2315,11 @@ class App:
             return
         t = s.get("cpu_temp")
         u, rpm = s.get("cpu_usage"), s.get("fan_rpm")
-        mode = {"bios": "BIOS 自動", "smart": "智慧曲線", "manual": "手動"}[self.cfg["mode"]]
+        preset = preset_of(self.cfg["curve"])
+        mode = {"bios": "BIOS 自動", "smart": f"智慧曲線（{preset_label(preset)}）",
+                "manual": "手動"}[self.cfg["mode"]]
+        if s.get("fan_fault"):
+            mode = "⚠ 風扇可能故障，已交回 BIOS"
         tip = [APP_NAME,
                f"CPU {'--' if t is None else t}°C · {'--' if u is None else f'{u:.0f}'}%",
                f"風扇 {'--' if rpm is None else rpm} RPM · {mode}"]
@@ -2236,7 +2334,13 @@ class App:
                 line += f" · {bt:.1f}°C"
             tip.append(line)
         self.tray.update("--" if t is None else str(t), temp_color(t), "\n".join(tip))
-        self.tray.set_menu_state(self.cfg["mode"], self.hw.can_control)
+        self.tray.set_menu_state(self.cfg["mode"], self.hw.can_control, preset)
+        fault = bool(s.get("fan_fault"))
+        if fault and not getattr(self, "_last_fault", False):
+            self.tray.balloon("⚠ 風扇可能故障",
+                              "已指定風扇轉速，但轉速持續為 0。已交回 BIOS 控制，請檢查風扇。",
+                              warn=True)
+        self._last_fault = fault
         emerg = bool(s.get("emergency"))
         if emerg and not self._last_emergency:
             self.tray.balloon("⚠ 過熱保護", f"CPU 溫度 {t}°C，風扇已強制全速。", warn=True)
@@ -2257,6 +2361,7 @@ class App:
 
     def refresh_view(self, s):
         self.update_cards(s)
+        self.update_preset_ui()
         self.chart.redraw()
         msg = s.get("error") or s.get("status") or ""
         fl = getattr(self, "_flash", None)
@@ -2284,8 +2389,12 @@ class App:
             sub = f"EC 狀態：{describe_fan_reg(reg)}"
             if tgt is not None:
                 sub += f" · 目標：{level_text(tgt)}"
-            c["fan"].set("--" if rpm is None else f"{rpm} RPM", sub, TEAL,
-                         None if rpm is None else rpm / self.chart.rpm_max)
+            if s.get("fan_fault"):
+                c["fan"].set("--" if rpm is None else f"{rpm} RPM",
+                             "⚠ 風扇可能故障，已交回 BIOS\n重新選擇模式可再試一次", HOT, 0)
+            else:
+                c["fan"].set("--" if rpm is None else f"{rpm} RPM", sub, TEAL,
+                             None if rpm is None else rpm / self.chart.rpm_max)
         else:
             c["fan"].set("--", "需要 EC 驅動才能讀取", MUTED)
 
