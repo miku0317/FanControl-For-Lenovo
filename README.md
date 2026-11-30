@@ -57,6 +57,12 @@ Lenovo ThinkPad 的風扇控制與系統監控程式（Windows 10 / 11，圖形�
 - 程式只會同時執行一個；再次開啟時會叫出已在執行的視窗。
 - 如果 Windows 把圖示收進「^」隱藏區，可以在 *設定 → 個人化 → 工作列 → 其他系統匣圖示* 把它設成永遠顯示。
 
+CPU 效能（標題列「CPU 效能」按鈕）：
+- **Turbo Boost 開關**與**最大處理器狀態**：使用 Windows 電源計畫設定，不需要額外驅動。關閉 Turbo 可明顯降低溫度、噪音與耗電。可選擇與安靜／平衡／效能連動（安靜 = 關閉 Turbo）。
+- **實際 CPU 頻率**：顯示在 CPU 使用率卡片與 CPU 效能視窗。
+- **功率上限 PL1／PL2（進階）**：可讀取與調整 CPU 功率上限、顯示即時 CPU 功耗與降頻原因（溫度／PROCHOT／功率上限）。需要 **WinRing0**（`WinRing0x64.dll` 與 `WinRing0x64.sys` 放在程式資料夾；本專案不內附，因為 Windows Defender 常把它判定為有風險的驅動）。BIOS 鎖定時無法修改；設定在重新開機後會被 BIOS 還原，可勾選「程式啟動時自動套用」。
+- **降壓**：ThinkPad T430 等第三代 Intel CPU（Ivy Bridge）沒有軟體電壓偏移介面（從第四代才有），因此無法降壓；真正的超頻也只有 XM 極致版 CPU 才能調倍頻。
+
 安全機制：
 - **過熱保護**：在智慧或手動模式下，CPU 溫度達到設定值（預設 85 °C）會強制全速，降到該值減 5 °C 以下才解除。
 - 連續 3 次讀不到 CPU 溫度，會自動交回 BIOS 控制。
@@ -120,7 +126,9 @@ Lenovo ThinkPad 的風扇控制與系統監控程式（Windows 10 / 11，圖形�
   "battery_ec_page": true,
   "smoothing": 5,
   "fan_fault_check": true,
-  "fan_fault_seconds": 15
+  "fan_fault_seconds": 15,
+  "turbo_link_presets": false,
+  "pl_apply_on_start": false
 }
 ```
 

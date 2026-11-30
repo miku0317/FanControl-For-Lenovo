@@ -43,7 +43,7 @@ from tkinter import font as tkfont
 from tkinter import messagebox
 
 APP_NAME = "FanControl"
-VERSION = "1.8.0"   # 發佈新版請用 release.py 更新
+VERSION = "1.9.0"   # 發佈新版請用 release.py 更新
 IS_WIN = sys.platform == "win32"
 IS_64 = ctypes.sizeof(ctypes.c_void_p) == 8
 
@@ -133,6 +133,12 @@ DEFAULT_CONFIG = {
     "smoothing": 5,              # 智慧曲線使用最近 N 秒的平均溫度（0 = 不平滑）
     "fan_fault_check": True,     # 指定等級 ≥1 但轉速持續為 0 時，判定風扇可能故障
     "fan_fault_seconds": 15,
+    "turbo_link_presets": False, # 切換安靜／平衡／效能時同時調整 Turbo（安靜 = 關閉）
+    "turbo_on_value": 2,         # 開啟 Turbo 時使用的效能提升模式值（記住使用者原本的設定）
+    "pl1": None,                 # 使用者設定的功率上限（W），None = 未設定
+    "pl2": None,
+    "pl_apply_on_start": False,  # 程式啟動時自動套用 PL1/PL2（重開機後 BIOS 會還原）
+    "pl_factory": None,          # 第一次讀到的原廠 [PL1, PL2]
 }
 
 
@@ -167,9 +173,19 @@ def load_config():
     cfg["poll_interval"] = float(min(5.0, max(0.5, float(cfg["poll_interval"]))))
     cfg["smoothing"] = int(min(30, max(0, int(cfg["smoothing"]))))
     cfg["fan_fault_seconds"] = int(min(120, max(5, int(cfg["fan_fault_seconds"]))))
+    cfg["turbo_on_value"] = int(cfg["turbo_on_value"]) if int(cfg["turbo_on_value"] or 0) > 0 else 2
+    for k in ("pl1", "pl2"):
+        try:
+            cfg[k] = float(cfg[k]) if cfg[k] is not None else None
+        except (TypeError, ValueError):
+            cfg[k] = None
+    f = cfg["pl_factory"]
+    if not (isinstance(f, list) and len(f) == 2 and all(isinstance(x, (int, float)) for x in f)):
+        cfg["pl_factory"] = None
     cfg["battery_temp_ec_reg"] = int(cfg["battery_temp_ec_reg"]) & 0xFF
     for k in ("minimize_to_tray", "close_to_tray", "start_minimized", "force_ec",
-              "battery_ec_page", "fan_fault_check"):
+              "battery_ec_page", "fan_fault_check", "turbo_link_presets",
+              "pl_apply_on_start"):
         cfg[k] = bool(cfg[k])
     return cfg
 
@@ -254,6 +270,38 @@ class UnsupportedModel(Exception):
     pass
 
 
+_winring0 = None
+
+
+def load_winring0():
+    """載入並初始化 WinRing0（I/O port 與 CPU MSR 共用）。失敗時丟出 PortIOError。"""
+    global _winring0
+    if _winring0 is not None:
+        return _winring0
+    if not IS_WIN:
+        raise PortIOError("僅支援 Windows")
+    name = "WinRing0x64.dll" if IS_64 else "WinRing0.dll"
+    path = PortIO._find(name)
+    if not path:
+        raise PortIOError(f"找不到 {name}")
+    dll = ctypes.WinDLL(path)
+    dll.InitializeOls.restype = ctypes.c_int
+    if not dll.InitializeOls():
+        raise PortIOError("WinRing0 初始化失敗（驅動被 Windows Defender／記憶體完整性封鎖，"
+                          "或缺少 WinRing0x64.sys）")
+    dll.ReadIoPortByte.argtypes = [u16]
+    dll.ReadIoPortByte.restype = u8
+    dll.WriteIoPortByte.argtypes = [u16, u8]
+    dll.WriteIoPortByte.restype = None
+    dll.Rdmsr.argtypes = [u32, ctypes.POINTER(u32), ctypes.POINTER(u32)]
+    dll.Rdmsr.restype = ctypes.c_int
+    dll.Wrmsr.argtypes = [u32, u32, u32]
+    dll.Wrmsr.restype = ctypes.c_int
+    atexit.register(dll.DeinitializeOls)
+    _winring0 = dll
+    return dll
+
+
 class PortIO:
     """透過第三方核心驅動讀寫 x86 I/O port。"""
 
@@ -297,20 +345,9 @@ class PortIO:
         self.backend = "InpOut"
 
     def _load_winring0(self):
-        name = "WinRing0x64.dll" if IS_64 else "WinRing0.dll"
-        path = self._find(name)
-        if not path:
-            raise PortIOError(f"找不到 {name}")
-        dll = ctypes.WinDLL(path)
-        dll.InitializeOls.restype = ctypes.c_int
-        if not dll.InitializeOls():
-            raise PortIOError("WinRing0 初始化失敗（驅動被封鎖或缺少 .sys 檔）")
-        dll.ReadIoPortByte.argtypes = [u16]
-        dll.ReadIoPortByte.restype = u8
-        dll.WriteIoPortByte.argtypes = [u16, u8]
-        dll.WriteIoPortByte.restype = None
+        dll = load_winring0()
         self._in, self._out = dll.ReadIoPortByte, dll.WriteIoPortByte
-        self._close = dll.DeinitializeOls
+        self._close = None          # 共用的 WinRing0 在程式結束時才關閉（CPU 效能功能也會用到）
         self.backend = "WinRing0"
 
     def inb(self, port):
@@ -922,6 +959,229 @@ class DemoBattery:
 
 
 # ════════════════════════════════════════════════════════════════════
+#  CPU 效能：Turbo／最大處理器狀態（Windows 電源設定）、實際頻率、功率上限（MSR）
+# ════════════════════════════════════════════════════════════════════
+GUID_SUB_PROCESSOR = "54533251-82be-4824-96c1-47b60b740d00"
+GUID_PERFBOOSTMODE = "be337238-0d82-4146-a960-4f3749d470c7"    # 處理器效能提升模式（Turbo）
+GUID_PROCTHROTTLEMAX = "bc5038f7-23e0-4960-96da-33abaf2814f0"  # 最大處理器狀態 %
+
+
+class PowerSettings:
+    """讀寫目前電源計畫的處理器設定（AC 與電池兩種狀態同時設定）。不需要額外驅動。"""
+
+    def __init__(self):
+        p = self.p = ctypes.WinDLL("powrprof")
+        G = ctypes.POINTER(GUID)
+        p.PowerGetActiveScheme.argtypes = [c_void_p, ctypes.POINTER(G)]
+        p.PowerGetActiveScheme.restype = u32
+        for fn in ("PowerReadACValueIndex", "PowerReadDCValueIndex"):
+            getattr(p, fn).argtypes = [c_void_p, G, G, G, ctypes.POINTER(u32)]
+            getattr(p, fn).restype = u32
+        for fn in ("PowerWriteACValueIndex", "PowerWriteDCValueIndex"):
+            getattr(p, fn).argtypes = [c_void_p, G, G, G, u32]
+            getattr(p, fn).restype = u32
+        p.PowerSetActiveScheme.argtypes = [c_void_p, G]
+        p.PowerSetActiveScheme.restype = u32
+        self.k32 = ctypes.WinDLL("kernel32")
+        self.k32.LocalFree.argtypes = [c_void_p]
+        self.sub = GUID.from_str(GUID_SUB_PROCESSOR)
+        self.boost = GUID.from_str(GUID_PERFBOOSTMODE)
+        self.maxstate = GUID.from_str(GUID_PROCTHROTTLEMAX)
+
+    def _scheme(self):
+        pp = ctypes.POINTER(GUID)()
+        if self.p.PowerGetActiveScheme(None, ctypes.byref(pp)) != 0:
+            raise OSError("無法取得目前的電源計畫")
+        g = GUID()
+        ctypes.memmove(ctypes.byref(g), pp, ctypes.sizeof(GUID))
+        self.k32.LocalFree(ctypes.cast(pp, c_void_p))
+        return g
+
+    def _read(self, setting):
+        sch, v = self._scheme(), u32()
+        if self.p.PowerReadACValueIndex(None, ctypes.byref(sch), ctypes.byref(self.sub),
+                                        ctypes.byref(setting), ctypes.byref(v)) != 0:
+            raise OSError("讀取電源設定失敗")
+        return v.value
+
+    def _write(self, setting, value):
+        sch = self._scheme()
+        for fn in (self.p.PowerWriteACValueIndex, self.p.PowerWriteDCValueIndex):
+            if fn(None, ctypes.byref(sch), ctypes.byref(self.sub), ctypes.byref(setting), value) != 0:
+                raise OSError("寫入電源設定失敗")
+        self.p.PowerSetActiveScheme(None, ctypes.byref(sch))    # 重新套用才會生效
+
+    def boost_mode(self):
+        return self._read(self.boost)          # 0 = 停用 Turbo
+
+    def set_boost_mode(self, value):
+        self._write(self.boost, int(value))
+
+    def max_state(self):
+        return self._read(self.maxstate)
+
+    def set_max_state(self, pct):
+        self._write(self.maxstate, int(min(100, max(5, pct))))
+
+
+class CpuFreq:
+    """以 Windows 效能計數器（% Processor Performance × 基本頻率）估算實際 CPU 頻率。"""
+
+    def __init__(self):
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE,
+                            r"HARDWARE\DESCRIPTION\System\CentralProcessor\0") as k:
+            self.base_mhz = int(winreg.QueryValueEx(k, "~MHz")[0])
+            try:
+                self.name = " ".join(str(winreg.QueryValueEx(k, "ProcessorNameString")[0]).split())
+            except OSError:
+                self.name = ""
+        pdh = self.pdh = ctypes.WinDLL("pdh")
+        pdh.PdhOpenQueryW.argtypes = [ctypes.c_wchar_p, ctypes.c_size_t, ctypes.POINTER(c_void_p)]
+        pdh.PdhAddEnglishCounterW.argtypes = [c_void_p, ctypes.c_wchar_p, ctypes.c_size_t,
+                                              ctypes.POINTER(c_void_p)]
+        pdh.PdhCollectQueryData.argtypes = [c_void_p]
+        pdh.PdhGetFormattedCounterValue.argtypes = [c_void_p, u32, c_void_p, c_void_p]
+        for fn in ("PdhOpenQueryW", "PdhAddEnglishCounterW", "PdhCollectQueryData",
+                   "PdhGetFormattedCounterValue"):
+            getattr(pdh, fn).restype = u32
+        self.q, self.c = c_void_p(), c_void_p()
+        if pdh.PdhOpenQueryW(None, 0, ctypes.byref(self.q)) != 0 or pdh.PdhAddEnglishCounterW(
+                self.q, r"\Processor Information(_Total)\% Processor Performance", 0,
+                ctypes.byref(self.c)) != 0:
+            raise OSError("無法建立 CPU 頻率計數器")
+        pdh.PdhCollectQueryData(self.q)
+
+    def read(self):
+        class VAL(ctypes.Structure):
+            _fields_ = [("CStatus", u32), ("pad", u32), ("doubleValue", ctypes.c_double)]
+        if self.pdh.PdhCollectQueryData(self.q) != 0:
+            return None
+        v = VAL()
+        if self.pdh.PdhGetFormattedCounterValue(self.c, 0x200, None, ctypes.byref(v)) != 0:
+            return None
+        return self.base_mhz * v.doubleValue / 100.0
+
+
+class CpuPower:
+    """Intel RAPL：封裝功耗、功率上限 PL1/PL2、降頻原因。需要 WinRing0（讀寫 CPU MSR）。"""
+    MSR_RAPL_POWER_UNIT, MSR_PKG_POWER_LIMIT = 0x606, 0x610
+    MSR_PKG_ENERGY_STATUS, MSR_PKG_POWER_INFO = 0x611, 0x614
+    IA32_PACKAGE_THERM_STATUS = 0x1B1
+
+    def __init__(self, msr_read, msr_write):
+        self.rd, self.wr = msr_read, msr_write
+        u = self.rd(self.MSR_RAPL_POWER_UNIT)
+        self.pu = 1.0 / (1 << (u & 0xF))               # 功率單位（W）
+        self.eu = 1.0 / (1 << ((u >> 8) & 0x1F))       # 能量單位（J）
+        self.tu = 1.0 / (1 << ((u >> 16) & 0xF))       # 時間單位（s）
+        self._last = (self.rd(self.MSR_PKG_ENERGY_STATUS) & 0xFFFFFFFF, time.monotonic())
+        self.tdp = (self.rd(self.MSR_PKG_POWER_INFO) & 0x7FFF) * self.pu or None
+
+    @classmethod
+    def open(cls):
+        dll = load_winring0()
+
+        def rd(idx):
+            lo, hi = u32(), u32()
+            if not dll.Rdmsr(idx, ctypes.byref(lo), ctypes.byref(hi)):
+                raise OSError(f"讀取 MSR 0x{idx:X} 失敗")
+            return hi.value << 32 | lo.value
+
+        def wr(idx, val):
+            if not dll.Wrmsr(idx, val & 0xFFFFFFFF, val >> 32):
+                raise OSError(f"寫入 MSR 0x{idx:X} 失敗")
+        return cls(rd, wr)
+
+    def package_watts(self):
+        e, t = self.rd(self.MSR_PKG_ENERGY_STATUS) & 0xFFFFFFFF, time.monotonic()
+        le, lt = self._last
+        self._last = (e, t)
+        dt = t - lt
+        return ((e - le) & 0xFFFFFFFF) * self.eu / dt if dt > 0.05 else None
+
+    def limits(self):
+        v = self.rd(self.MSR_PKG_POWER_LIMIT)
+        y, z = (v >> 17) & 0x1F, (v >> 22) & 0x3
+        return {"pl1": (v & 0x7FFF) * self.pu, "pl1_on": bool(v >> 15 & 1),
+                "pl2": ((v >> 32) & 0x7FFF) * self.pu, "pl2_on": bool(v >> 47 & 1),
+                "tau": (1 << y) * (1 + z / 4.0) * self.tu, "locked": bool(v >> 63 & 1), "raw": v}
+
+    def set_limits(self, pl1, pl2):
+        v = self.rd(self.MSR_PKG_POWER_LIMIT)
+        if v >> 63 & 1:
+            raise OSError("BIOS 已鎖定功率上限暫存器（MSR 0x610 bit 63），無法修改")
+        a, b = int(round(pl1 / self.pu)), int(round(pl2 / self.pu))
+        if not (0 < a <= 0x7FFF and 0 < b <= 0x7FFF):
+            raise ValueError("數值超出範圍")
+        new = (v & ~0x7FFF & ~(0x7FFF << 32)) | a | (b << 32) | (1 << 15) | (1 << 47)
+        self.wr(self.MSR_PKG_POWER_LIMIT, new)
+        got = self.rd(self.MSR_PKG_POWER_LIMIT)
+        if (got & 0x7FFF, (got >> 32) & 0x7FFF) != (a, b):
+            raise OSError("寫入後讀回的數值不符，CPU 可能不接受這個設定")
+
+    def throttle_reasons(self):
+        """目前是否因溫度、PROCHOT 或功率上限而降頻（封裝溫度狀態 MSR）。"""
+        v = self.rd(self.IA32_PACKAGE_THERM_STATUS)
+        reasons = []
+        if v & 0x1:
+            reasons.append("溫度")
+        if v & 0x4:
+            reasons.append("PROCHOT")
+        if v & 0x400:
+            reasons.append("功率上限")
+        return reasons
+
+
+class DemoPowerSettings:
+    def __init__(self):
+        self.boost, self.state = 2, 100
+
+    def boost_mode(self):
+        return self.boost
+
+    def set_boost_mode(self, v):
+        self.boost = int(v)
+
+    def max_state(self):
+        return self.state
+
+    def set_max_state(self, pct):
+        self.state = int(pct)
+
+
+class DemoCpuFreq:
+    name = "Intel(R) Core(TM) i5-3320M CPU @ 2.60GHz（展示）"
+    base_mhz = 2600
+
+    def __init__(self, hw, power):
+        self.hw, self.power = hw, power
+
+    def read(self):
+        top = 3300 if self.power.boost else 2600
+        return 1200 + (top - 1200) * self.hw.load() * self.power.state / 100
+
+
+def demo_cpu_power():
+    """模擬 MSR：TDP 35 W、PL1 35 W、PL2 43.75 W、時間窗 28 秒。"""
+    regs = {CpuPower.MSR_RAPL_POWER_UNIT: 0xA0E03,
+            CpuPower.MSR_PKG_POWER_INFO: 280,
+            CpuPower.MSR_PKG_POWER_LIMIT: (280 | 1 << 15 | (0x0E << 17) | (3 << 22))
+            | (350 | 1 << 15) << 32,
+            CpuPower.IA32_PACKAGE_THERM_STATUS: 0}
+    start = time.monotonic()
+
+    def rd(idx):
+        if idx == CpuPower.MSR_PKG_ENERGY_STATUS:
+            return int((time.monotonic() - start) * 15 * 16384) & 0xFFFFFFFF   # 約 15 W
+        return regs[idx]
+
+    def wr(idx, val):
+        regs[idx] = val
+    return CpuPower(rd, wr)
+
+
+# ════════════════════════════════════════════════════════════════════
 #  電池溫度診斷（全部唯讀）
 # ════════════════════════════════════════════════════════════════════
 # 掃描 WMI：root/wmi 與 root/cimv2 中和電池有關的類別，以及所有 Lenovo / ThinkPad 命名空間；
@@ -1273,6 +1533,8 @@ class FanController:
 #  監控執行緒
 # ════════════════════════════════════════════════════════════════════
 class Monitor(threading.Thread):
+    psettings = freq = cpu_power = cpu_power_err = None   # 由 main() 設定（CPU 效能功能）
+
     def __init__(self, hw, cpu, battery, controller, cfg):
         super().__init__(daemon=True)
         self.hw, self.cpu, self.battery = hw, cpu, battery
@@ -1296,6 +1558,36 @@ class Monitor(threading.Thread):
                     self.snapshot["error"] = f"監控錯誤：{e}"
             interval = self.cfg["poll_interval"]
             self.stop_event.wait(max(0.2, interval - (time.monotonic() - t0)))
+
+    def _cpu_perf(self, snap):
+        """CPU 頻率、功耗、降頻原因（每輪），Turbo／最大處理器狀態（每 5 秒）。"""
+        freq = getattr(self, "freq", None)
+        try:
+            snap["cpu_mhz"] = freq.read() if freq else None
+        except OSError:
+            snap["cpu_mhz"] = None
+        power = getattr(self, "cpu_power", None)
+        if power:
+            try:
+                snap["cpu_watts"] = power.package_watts()
+                snap["throttle"] = power.throttle_reasons()
+            except OSError:
+                pass
+        ps = getattr(self, "psettings", None)
+        now = time.monotonic()
+        if ps and now - getattr(self, "_ps_t", -99) >= 5:
+            self._ps_t = now
+            try:
+                self._ps = (ps.boost_mode(), ps.max_state())
+            except OSError:
+                self._ps = None
+        ps_val = getattr(self, "_ps", None)
+        snap["turbo"] = None if ps_val is None else ps_val[0] != 0
+        snap["max_state"] = None if ps_val is None else ps_val[1]
+
+    def refresh_power_settings(self):
+        """GUI 改了設定後，下一輪立刻重新讀取。"""
+        self._ps_t = -99
 
     def _tick(self):
         hb = getattr(self, "heartbeat", None)
@@ -1333,6 +1625,7 @@ class Monitor(threading.Thread):
         snap["bat_ec"] = getattr(self, "_bat_ec", None) if self.cfg["battery_ec_page"] else None
         self.controller.step(snap["cpu_temp"], reg, rpm)
         snap["fan_fault"] = self.controller.fault
+        self._cpu_perf(snap)
         snap["target"] = self.controller.target
         snap["status"] = self.controller.status
         snap["emergency"] = self.controller.emergency
@@ -1962,6 +2255,7 @@ class App:
         ok = self.hw.can_control
         self._button(hdr, "最小化到系統匣" if self.tray else "最小化",
                      self.minimize).pack(side="right")
+        self._button(hdr, "CPU 效能", self.open_cpu_window).pack(side="right", padx=(0, self.px(6)))
         self.badge = tk.Label(hdr, text=("● " if ok else "○ ") + self.hw.name, bg=BG,
                               fg=GREEN if ok else YELLOW, font=(self.font, 9))
         self.badge.pack(side="right", padx=(0, self.px(12)))
@@ -2215,7 +2509,12 @@ class App:
         self.fill_curve(curve)
         self.set_mode("smart")
         self.update_preset_ui()
-        self.flash(f"已切換為「{PRESETS[key][0]}」模式")
+        msg = f"已切換為「{PRESETS[key][0]}」模式"
+        if self.cfg["turbo_link_presets"] and self.monitor.psettings:
+            on = key != "quiet"
+            if self.set_turbo(on, quiet=True):
+                msg += f"，Turbo {'開啟' if on else '關閉'}"
+        self.flash(msg)
 
     def update_preset_ui(self):
         cur = preset_of(self.cfg["curve"])
@@ -2374,7 +2673,19 @@ class App:
     def update_cards(self, s):
         c = self.cards
         u = s.get("cpu_usage")
-        c["cpu"].set("--" if u is None else f"{u:.0f}%", "總使用率（所有核心）",
+        parts = []
+        if s.get("cpu_mhz"):
+            parts.append(f"{s['cpu_mhz'] / 1000:.2f} GHz")
+        if s.get("cpu_watts") is not None:
+            parts.append(f"{s['cpu_watts']:.1f} W")
+        if s.get("turbo") is False:
+            parts.append("Turbo 關")
+        if s.get("max_state") is not None and s["max_state"] < 100:
+            parts.append(f"上限 {s['max_state']}%")
+        sub = " · ".join(parts) or "總使用率（所有核心）"
+        if s.get("throttle"):
+            sub += f"\n降頻：{'、'.join(s['throttle'])}"
+        c["cpu"].set("--" if u is None else f"{u:.0f}%", sub,
                      BLUE, None if u is None else u / 100)
 
         t = s.get("cpu_temp")
@@ -2486,6 +2797,227 @@ class App:
             c["rate"].set(f"{w:+.1f} W", f"{kind} · {volt}{amps}", col, min(1, abs(w) / 65))
 
     # ---------------- 結束 ----------------
+    # ---------------- CPU 效能 ----------------
+    def set_turbo(self, on, quiet=False):
+        ps = self.monitor.psettings
+        if not ps:
+            return False
+        try:
+            cur = ps.boost_mode()
+            if on:
+                ps.set_boost_mode(self.cfg["turbo_on_value"] if cur == 0 else cur)
+            else:
+                if cur:
+                    self.cfg["turbo_on_value"] = cur      # 記住原本的模式，開啟時還原
+                ps.set_boost_mode(0)
+        except OSError as e:
+            if not quiet:
+                messagebox.showerror(APP_NAME, f"無法變更 Turbo 設定：{e}")
+            return False
+        save_config(self.cfg)
+        self.monitor.refresh_power_settings()
+        var = getattr(self, "_turbo_var", None)
+        if var is not None:
+            try:
+                var.set("on" if on else "off")
+            except tk.TclError:
+                pass
+        if not quiet:
+            self.flash(f"Turbo Boost 已{'開啟' if on else '關閉'}")
+        return True
+
+    def open_cpu_window(self):
+        win = getattr(self, "_cpu_win", None)
+        if win is not None and win.winfo_exists():
+            win.deiconify()
+            win.lift()
+            return
+        m = self.monitor
+        win = self._cpu_win = tk.Toplevel(self.root, bg=BG)
+        win.title(f"{APP_NAME} — CPU 效能")
+        win.geometry(f"{self.px(640)}x{self.px(600)}")
+        P = self.px
+
+        def section(title):
+            f = tk.Frame(win, bg=CARD, highlightthickness=1, highlightbackground=LINE)
+            f.pack(fill="x", padx=P(12), pady=(P(8), 0))
+            tk.Label(f, text=title, bg=CARD, fg=FG, font=(self.font, 10, "bold"),
+                     anchor="w").pack(fill="x", padx=P(12), pady=(P(8), P(2)))
+            return f
+
+        def note(parent, text, color=MUTED):
+            lb = tk.Label(parent, text=text, bg=CARD, fg=color, font=(self.font, 8),
+                          anchor="w", justify="left")
+            lb.pack(fill="x", padx=P(12), pady=(0, P(4)))
+            lb.bind("<Configure>", lambda e: lb.config(wraplength=max(100, e.width - 4)))
+            return lb
+
+        name = getattr(m.freq, "name", "") if m.freq else ""
+        tk.Label(win, text=name or "CPU", bg=BG, fg=FG, font=(self.font, 11, "bold"),
+                 anchor="w").pack(fill="x", padx=P(14), pady=(P(10), 0))
+        live = tk.Label(win, text="", bg=BG, fg=MUTED, font=(self.font, 9), anchor="w")
+        live.pack(fill="x", padx=P(14))
+
+        # ---- Turbo／最大處理器狀態 ----
+        f = section("Turbo Boost 與最大處理器狀態")
+        ps = m.psettings
+        if not ps:
+            note(f, "無法讀取 Windows 電源設定。", HOT)
+        else:
+            try:
+                boost, state = ps.boost_mode(), ps.max_state()
+            except OSError:
+                boost, state = 2, 100
+            self._turbo_var = tk.StringVar(value="on" if boost else "off")
+            row = tk.Frame(f, bg=CARD)
+            row.pack(fill="x", padx=P(8))
+            for text, val in (("Turbo 開啟", "on"), ("Turbo 關閉（較涼、較安靜）", "off")):
+                tk.Radiobutton(row, text=text, value=val, variable=self._turbo_var,
+                               command=lambda: self.set_turbo(self._turbo_var.get() == "on"),
+                               bg=CARD, fg=FG, selectcolor=CARD2, activebackground=CARD,
+                               activeforeground=FG, font=(self.font, 10),
+                               highlightthickness=0).pack(side="left", padx=(0, P(12)))
+            row2 = tk.Frame(f, bg=CARD)
+            row2.pack(fill="x", padx=P(12), pady=(P(4), 0))
+            tk.Label(row2, text="最大處理器狀態", bg=CARD, fg=FG, font=(self.font, 9)).pack(side="left")
+            st_lbl = tk.Label(row2, text=f"{state}%", bg=CARD, fg=FG, font=(self.font, 9, "bold"))
+            st_lbl.pack(side="right")
+            scale = tk.Scale(f, from_=50, to=100, orient="horizontal", showvalue=False,
+                             resolution=5, bg="#aab3c0", troughcolor=CARD2, highlightthickness=0,
+                             bd=0, sliderrelief="flat", sliderlength=P(22), width=P(12),
+                             command=lambda v: st_lbl.config(text=f"{int(float(v))}%"))
+            scale.set(state)
+            scale.pack(fill="x", padx=P(12))
+
+            def apply_state(_e=None):
+                try:
+                    ps.set_max_state(int(scale.get()))
+                    m.refresh_power_settings()
+                    self.flash(f"最大處理器狀態已設為 {int(scale.get())}%")
+                except OSError as e:
+                    messagebox.showerror(APP_NAME, f"無法變更：{e}", parent=win)
+            scale.bind("<ButtonRelease-1>", apply_state)
+            link = tk.BooleanVar(value=self.cfg["turbo_link_presets"])
+            tk.Checkbutton(f, text="切換安靜／平衡／效能時同時調整 Turbo（安靜 = 關閉，其他 = 開啟）",
+                           variable=link, command=lambda: (self.cfg.__setitem__(
+                               "turbo_link_presets", bool(link.get())), save_config(self.cfg)),
+                           bg=CARD, fg=FG, selectcolor=CARD2, activebackground=CARD,
+                           activeforeground=FG, font=(self.font, 9), anchor="w",
+                           highlightthickness=0).pack(fill="x", padx=P(8))
+            note(f, "使用 Windows 電源計畫設定（插電與電池都會套用），不需要額外驅動。"
+                    "關閉 Turbo 後 CPU 最高只跑基本頻率，溫度、噪音與耗電會明顯降低；"
+                    "最大處理器狀態低於 100% 也會停用 Turbo。")
+
+        # ---- 功率上限 ----
+        f = section("功率上限 PL1／PL2（進階）")
+        cp = m.cpu_power
+        if not cp:
+            note(f, f"目前無法使用：{m.cpu_power_err or '未載入'}", YELLOW)
+            note(f, "這個功能需要讀寫 CPU 暫存器（MSR）的驅動 WinRing0：把 WinRing0x64.dll 與 "
+                    "WinRing0x64.sys 放到程式同一個資料夾後重新開啟程式。注意：Windows Defender "
+                    "常會把 WinRing0 判定為有風險的驅動並封鎖，Windows 11 的「記憶體完整性」也會擋下它；"
+                    "是否要允許請自行評估。")
+        else:
+            info = tk.Label(f, text="", bg=CARD, fg=FG, font=(self.mono, 9), anchor="w",
+                            justify="left")
+            info.pack(fill="x", padx=P(12))
+            row = tk.Frame(f, bg=CARD)
+            row.pack(fill="x", padx=P(12), pady=P(6))
+            tdp = cp.tdp or 35
+            lim = cp.limits()
+            sp1 = self._spin(row, 5, int(tdp * 1.6), width=6)
+            sp2 = self._spin(row, 5, int(tdp * 2), width=6)
+            for lbl, sp, val in (("PL1（長時間）", sp1, self.cfg["pl1"] or lim["pl1"]),
+                                 ("PL2（短時間）", sp2, self.cfg["pl2"] or lim["pl2"])):
+                tk.Label(row, text=lbl, bg=CARD, fg=FG, font=(self.font, 9)).pack(side="left")
+                sp.delete(0, "end")
+                sp.insert(0, f"{val:g}")
+                sp.pack(side="left", padx=(P(4), 0))
+                tk.Label(row, text="W", bg=CARD, fg=FG, font=(self.font, 9)).pack(
+                    side="left", padx=(P(2), P(12)))
+
+            def refresh_info():
+                try:
+                    L = cp.limits()
+                except OSError as e:
+                    info.config(text=f"讀取失敗：{e}")
+                    return
+                fac = self.cfg["pl_factory"]
+                info.config(text=(f"TDP {tdp:g} W ｜ 目前 PL1 {L['pl1']:g} W、PL2 {L['pl2']:g} W、"
+                                  f"時間窗 {L['tau']:g} 秒 ｜ {'🔒 BIOS 已鎖定' if L['locked'] else '未鎖定'}"
+                                  + (f"\n原廠值：PL1 {fac[0]:g} W、PL2 {fac[1]:g} W" if fac else "")))
+                for w in btns:
+                    w.config(state="disabled" if L["locked"] else "normal")
+
+            def apply(values=None):
+                try:
+                    pl1, pl2 = values or (float(sp1.get()), float(sp2.get()))
+                except ValueError:
+                    messagebox.showerror(APP_NAME, "請輸入數字", parent=win)
+                    return
+                if not (5 <= pl1 <= tdp * 1.6 and pl1 <= pl2 <= tdp * 2):
+                    messagebox.showerror(APP_NAME, f"範圍：PL1 5–{tdp * 1.6:g} W，"
+                                                   f"PL2 需 ≥ PL1 且 ≤ {tdp * 2:g} W", parent=win)
+                    return
+                if values is None and (pl1 > tdp or pl2 > tdp * 1.25) and not messagebox.askyesno(
+                        APP_NAME, "提高功率上限會讓 CPU 維持較高頻率更久，溫度與耗電都會上升，"
+                                  "可能更常觸發過熱保護。T430 的散熱有限，雙核 CPU 通常提升不多。\n\n"
+                                  "設定在重新開機後會由 BIOS 還原。要繼續嗎？", parent=win):
+                    return
+                try:
+                    cp.set_limits(pl1, pl2)
+                except (OSError, ValueError) as e:
+                    messagebox.showerror(APP_NAME, f"套用失敗：{e}", parent=win)
+                    return
+                self.cfg["pl1"], self.cfg["pl2"] = (None, None) if values else (pl1, pl2)
+                save_config(self.cfg)
+                if values:
+                    sp1.delete(0, "end")
+                    sp1.insert(0, f"{pl1:g}")
+                    sp2.delete(0, "end")
+                    sp2.insert(0, f"{pl2:g}")
+                refresh_info()
+                self.flash(f"功率上限已設為 PL1 {pl1:g} W、PL2 {pl2:g} W")
+
+            b1 = self._button(row, "套用", apply)
+            b1.pack(side="left")
+            fac = self.cfg["pl_factory"]
+            b2 = self._button(row, "還原原廠值", lambda: apply(tuple(fac)) if fac else None)
+            b2.pack(side="left", padx=(P(6), 0))
+            btns = [b1, b2]
+            auto = tk.BooleanVar(value=self.cfg["pl_apply_on_start"])
+            tk.Checkbutton(f, text="程式啟動時自動套用上面的設定（重開機後 BIOS 會還原成原廠值）",
+                           variable=auto, command=lambda: (self.cfg.__setitem__(
+                               "pl_apply_on_start", bool(auto.get())), save_config(self.cfg)),
+                           bg=CARD, fg=FG, selectcolor=CARD2, activebackground=CARD,
+                           activeforeground=FG, font=(self.font, 9), anchor="w",
+                           highlightthickness=0).pack(fill="x", padx=P(8))
+            note(f, "PL1 是長時間可維持的功率，PL2 是短時間爆發的功率。"
+                    "T430 多半是溫度先到頂而降頻，提高上限的效果有限；若「降頻原因」常出現「功率上限」才有幫助。")
+            refresh_info()
+
+        tk.Label(win, text="※ 第三代 Intel CPU（Ivy Bridge）不支援用軟體降壓，因此沒有降壓選項。",
+                 bg=BG, fg=MUTED, font=(self.font, 8), anchor="w").pack(
+            fill="x", padx=P(14), pady=(P(8), 0))
+        self._button(win, "關閉", win.destroy).pack(anchor="e", padx=P(12), pady=P(10))
+
+        def tick():
+            if not win.winfo_exists():
+                return
+            s = m.get()
+            parts = []
+            if s.get("cpu_mhz"):
+                parts.append(f"目前頻率 {s['cpu_mhz'] / 1000:.2f} GHz")
+            if m.freq:
+                parts.append(f"基本頻率 {m.freq.base_mhz / 1000:.2f} GHz")
+            if s.get("cpu_watts") is not None:
+                parts.append(f"CPU 功耗 {s['cpu_watts']:.1f} W")
+            if m.cpu_power:
+                parts.append("降頻原因：" + ("、".join(s.get("throttle") or []) or "無"))
+            live.config(text=" ｜ ".join(parts))
+            win.after(1000, tick)
+        tick()
+
     # ---------------- 電池溫度診斷 ----------------
     def open_battery_diag(self):
         win = getattr(self, "_diag_win", None)
@@ -2895,8 +3427,44 @@ def main():
         except OSError:
             battery = None
 
+    # CPU 效能：Windows 電源設定、實際頻率（不需驅動）；功率上限（需要 WinRing0）
+    psettings = freq = cpu_power = None
+    cpu_power_err = None
+    if demo:
+        psettings = DemoPowerSettings()
+        freq = DemoCpuFreq(hw, psettings)
+        cpu_power = demo_cpu_power()
+    else:
+        try:
+            psettings = PowerSettings()
+        except OSError:
+            pass
+        try:
+            freq = CpuFreq()
+        except OSError:
+            pass
+        if is_admin():
+            try:
+                cpu_power = CpuPower.open()
+            except (PortIOError, OSError) as e:
+                cpu_power_err = str(e)
+        else:
+            cpu_power_err = "需要系統管理員權限"
+    if cpu_power:
+        try:
+            lim = cpu_power.limits()
+            if cfg["pl_factory"] is None:          # 記住原廠值，供「還原原廠值」使用
+                cfg["pl_factory"] = [round(lim["pl1"], 3), round(lim["pl2"], 3)]
+                save_config(cfg)
+            if cfg["pl_apply_on_start"] and cfg["pl1"] and cfg["pl2"]:
+                cpu_power.set_limits(cfg["pl1"], cfg["pl2"])
+        except (OSError, ValueError) as e:
+            cpu_power_err = f"套用功率上限失敗：{e}"
+
     controller = FanController(hw, cfg)
     monitor = Monitor(hw, cpu, battery, controller, cfg)
+    monitor.psettings, monitor.freq, monitor.cpu_power = psettings, freq, cpu_power
+    monitor.cpu_power_err = cpu_power_err
     atexit.register(shutdown, monitor, controller, hw)
 
     tray_events = queue.Queue()
