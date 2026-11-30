@@ -43,7 +43,7 @@ from tkinter import font as tkfont
 from tkinter import messagebox
 
 APP_NAME = "FanControl"
-VERSION = "1.10.0"   # 發佈新版請用 release.py 更新
+VERSION = "1.11.0"   # 發佈新版請用 release.py 更新
 IS_WIN = sys.platform == "win32"
 IS_64 = ctypes.sizeof(ctypes.c_void_p) == 8
 
@@ -139,6 +139,10 @@ DEFAULT_CONFIG = {
     "pl2": None,
     "pl_apply_on_start": False,  # 程式啟動時自動套用 PL1/PL2（重開機後 BIOS 會還原）
     "pl_factory": None,          # 第一次讀到的原廠 [PL1, PL2]
+    "turbo_ratios": None,        # 使用者設定的 1–4 核 Turbo 倍頻，None = 未設定
+    "turbo_factory": None,       # 第一次讀到的原廠 Turbo 倍頻
+    "turbo_apply_on_start": False,
+    "turbo_apply_pending": False,  # 啟動自動套用後尚未穩定運作 3 分鐘（用來偵測開機當機循環）
 }
 
 
@@ -179,13 +183,17 @@ def load_config():
             cfg[k] = float(cfg[k]) if cfg[k] is not None else None
         except (TypeError, ValueError):
             cfg[k] = None
+    for k in ("turbo_ratios", "turbo_factory"):
+        v = cfg[k]
+        if not (isinstance(v, list) and len(v) == 4 and all(isinstance(x, int) and 8 <= x <= 80 for x in v)):
+            cfg[k] = None
     f = cfg["pl_factory"]
     if not (isinstance(f, list) and len(f) == 2 and all(isinstance(x, (int, float)) for x in f)):
         cfg["pl_factory"] = None
     cfg["battery_temp_ec_reg"] = int(cfg["battery_temp_ec_reg"]) & 0xFF
     for k in ("minimize_to_tray", "close_to_tray", "start_minimized", "force_ec",
               "battery_ec_page", "fan_fault_check", "turbo_link_presets",
-              "pl_apply_on_start"):
+              "pl_apply_on_start", "turbo_apply_on_start", "turbo_apply_pending"):
         cfg[k] = bool(cfg[k])
     return cfg
 
@@ -1320,6 +1328,25 @@ class CpuPower:
         if (got & 0x7FFF, (got >> 32) & 0x7FFF) != (a, b):
             raise OSError("寫入後讀回的數值不符，CPU 可能不接受這個設定")
 
+    MSR_PLATFORM_INFO, MSR_TURBO_RATIO_LIMIT = 0xCE, 0x1AD
+
+    def platform_info(self):
+        """基本倍頻與 BIOS 是否允許調整 Turbo 倍頻（MSR_PLATFORM_INFO bit 28）。"""
+        v = self.rd(self.MSR_PLATFORM_INFO)
+        return {"base": (v >> 8) & 0xFF, "programmable": bool(v >> 28 & 1)}
+
+    def turbo_ratios(self):
+        """1／2／3／4 核心同時運作時的最高 Turbo 倍頻。"""
+        v = self.rd(self.MSR_TURBO_RATIO_LIMIT)
+        return [(v >> (8 * i)) & 0xFF for i in range(4)]
+
+    def set_turbo_ratios(self, ratios):
+        """寫入 1–4 核 Turbo 倍頻（保留其他位元），回傳 CPU 實際接受的值。"""
+        v = self.rd(self.MSR_TURBO_RATIO_LIMIT)
+        new = (v & ~0xFFFFFFFF) | sum((int(r) & 0xFF) << (8 * i) for i, r in enumerate(ratios))
+        self.wr(self.MSR_TURBO_RATIO_LIMIT, new)
+        return self.turbo_ratios()
+
     def throttle_reasons(self):
         """目前是否因溫度、PROCHOT 或功率上限而降頻（封裝溫度狀態 MSR）。"""
         v = self.rd(self.IA32_PACKAGE_THERM_STATUS)
@@ -1331,6 +1358,22 @@ class CpuPower:
         if v & 0x400:
             reasons.append("功率上限")
         return reasons
+
+
+TURBO_MAX_BINS = 4      # Ivy Bridge「部分解鎖」CPU 最多可比原廠高 4 個倍頻
+
+
+def validate_turbo_ratios(ratios, factory):
+    """檢查 1–4 核倍頻：不可低於原廠 −10、不可高於原廠 +4、核心越多倍頻不可越高。"""
+    if len(ratios) != 4:
+        raise ValueError("需要 4 個數值")
+    for i, (r, f) in enumerate(zip(ratios, factory)):
+        if not (f - 10 <= r <= f + TURBO_MAX_BINS):
+            raise ValueError(f"{i + 1} 核倍頻需在 {f - 10}–{f + TURBO_MAX_BINS} 之間（原廠 {f}）")
+    for i in range(3):
+        if ratios[i + 1] > ratios[i]:
+            raise ValueError(f"{i + 2} 核倍頻不能高於 {i + 1} 核（Intel 規定核心越多倍頻相同或越低）")
+    return [int(r) for r in ratios]
 
 
 class DemoPowerSettings:
@@ -1368,7 +1411,10 @@ def demo_cpu_power():
             CpuPower.MSR_PKG_POWER_INFO: 280,
             CpuPower.MSR_PKG_POWER_LIMIT: (280 | 1 << 15 | (0x0E << 17) | (3 << 22))
             | (350 | 1 << 15) << 32,
-            CpuPower.IA32_PACKAGE_THERM_STATUS: 0}
+            CpuPower.IA32_PACKAGE_THERM_STATUS: 0,
+            CpuPower.MSR_PLATFORM_INFO: (26 << 8) | (1 << 28),
+            CpuPower.MSR_TURBO_RATIO_LIMIT: 0x22222324}
+    factory = [36, 35, 34, 34]
     start = time.monotonic()
 
     def rd(idx):
@@ -1377,6 +1423,9 @@ def demo_cpu_power():
         return regs[idx]
 
     def wr(idx, val):
+        if idx == CpuPower.MSR_TURBO_RATIO_LIMIT:      # 模擬 CPU 只接受到原廠 +4
+            val = (val & ~0xFFFFFFFF) | sum(min((val >> (8 * i)) & 0xFF, factory[i] + 4) << (8 * i)
+                                            for i in range(4))
         regs[idx] = val
     return CpuPower(rd, wr)
 
@@ -3035,12 +3084,21 @@ class App:
         m = self.monitor
         win = self._cpu_win = tk.Toplevel(self.root, bg=BG)
         win.title(f"{APP_NAME} — CPU 效能")
-        win.geometry(f"{self.px(640)}x{self.px(600)}")
+        win.geometry(f"{self.px(1000)}x{self.px(520)}")
         P = self.px
+        cols = []
 
-        def section(title):
-            f = tk.Frame(win, bg=CARD, highlightthickness=1, highlightbackground=LINE)
-            f.pack(fill="x", padx=P(12), pady=(P(8), 0))
+        def section(title, col):
+            if not cols:                    # 左右兩欄（T430 螢幕高度有限）
+                body = tk.Frame(win, bg=BG)
+                body.pack(fill="both", expand=True, padx=P(6))
+                for i in range(2):
+                    c = tk.Frame(body, bg=BG)
+                    c.grid(row=0, column=i, sticky="nsew")
+                    body.columnconfigure(i, weight=1, uniform="c")
+                    cols.append(c)
+            f = tk.Frame(cols[col], bg=CARD, highlightthickness=1, highlightbackground=LINE)
+            f.pack(fill="x", padx=P(6), pady=(P(8), 0))
             tk.Label(f, text=title, bg=CARD, fg=FG, font=(self.font, 10, "bold"),
                      anchor="w").pack(fill="x", padx=P(12), pady=(P(8), P(2)))
             return f
@@ -3059,7 +3117,7 @@ class App:
         live.pack(fill="x", padx=P(14))
 
         # ---- Turbo／最大處理器狀態 ----
-        f = section("Turbo Boost 與最大處理器狀態")
+        f = section("Turbo Boost 與最大處理器狀態", 0)
         ps = m.psettings
         if not ps:
             note(f, "無法讀取 Windows 電源設定。", HOT)
@@ -3109,7 +3167,7 @@ class App:
                     "最大處理器狀態低於 100% 也會停用 Turbo。")
 
         # ---- 功率上限 ----
-        f = section("功率上限 PL1／PL2（進階）")
+        f = section("功率上限 PL1／PL2（進階）", 1)
         cp = m.cpu_power
         if not cp:
             note(f, f"目前無法使用：{m.cpu_power_err or '未載入'}", YELLOW)
@@ -3124,6 +3182,7 @@ class App:
             info = tk.Label(f, text="", bg=CARD, fg=FG, font=(self.mono, 9), anchor="w",
                             justify="left")
             info.pack(fill="x", padx=P(12))
+            info.bind("<Configure>", lambda e: info.config(wraplength=max(100, e.width - 4)))
             row = tk.Frame(f, bg=CARD)
             row.pack(fill="x", padx=P(12), pady=P(6))
             tdp = cp.tdp or 35
@@ -3146,8 +3205,8 @@ class App:
                     info.config(text=f"讀取失敗：{e}")
                     return
                 fac = self.cfg["pl_factory"]
-                info.config(text=(f"驅動：{cp.backend} ｜ TDP {tdp:g} W ｜ 目前 PL1 {L['pl1']:g} W、PL2 {L['pl2']:g} W、"
-                                  f"時間窗 {L['tau']:g} 秒 ｜ {'🔒 BIOS 已鎖定' if L['locked'] else '未鎖定'}"
+                info.config(text=(f"驅動：{cp.backend} ｜ TDP {tdp:g} W ｜ {'🔒 BIOS 已鎖定' if L['locked'] else '未鎖定'}\n"
+                                  f"目前 PL1 {L['pl1']:g} W、PL2 {L['pl2']:g} W、時間窗 {L['tau']:g} 秒"
                                   + (f"\n原廠值：PL1 {fac[0]:g} W、PL2 {fac[1]:g} W" if fac else "")))
                 for w in btns:
                     w.config(state="disabled" if L["locked"] else "normal")
@@ -3199,6 +3258,9 @@ class App:
                     "T430 多半是溫度先到頂而降頻，提高上限的效果有限；若「降頻原因」常出現「功率上限」才有幫助。")
             refresh_info()
 
+        if cp:
+            self._build_turbo_ratio_section(section("Turbo 倍頻（超頻）", 0), win, cp, note)
+
         tk.Label(win, text="※ 第三代 Intel CPU（Ivy Bridge）不支援用軟體降壓，因此沒有降壓選項。",
                  bg=BG, fg=MUTED, font=(self.font, 8), anchor="w").pack(
             fill="x", padx=P(14), pady=(P(8), 0))
@@ -3220,6 +3282,93 @@ class App:
             live.config(text=" ｜ ".join(parts))
             win.after(1000, tick)
         tick()
+
+    def _build_turbo_ratio_section(self, f, win, cp, note):
+        P = self.px
+        try:
+            pinfo, cur = cp.platform_info(), cp.turbo_ratios()
+        except OSError as e:
+            note(f, f"無法讀取 Turbo 倍頻：{e}", HOT)
+            return
+        fac = self.cfg["turbo_factory"] or cur
+        base, prog = pinfo["base"], pinfo["programmable"]
+        info = tk.Label(f, text="", bg=CARD, fg=FG, font=(self.mono, 9), anchor="w", justify="left")
+        info.pack(fill="x", padx=P(12))
+        row = tk.Frame(f, bg=CARD)
+        row.pack(fill="x", padx=P(12), pady=P(6))
+        spins = []
+        start = self.cfg["turbo_ratios"] or cur
+        for i in range(4):
+            tk.Label(row, text=f"{i + 1} 核", bg=CARD, fg=FG, font=(self.font, 9)).pack(
+                side="left", padx=(0 if i == 0 else P(8), P(2)))
+            sp = self._spin(row, fac[i] - 10, fac[i] + TURBO_MAX_BINS, width=3)
+            sp.delete(0, "end")
+            sp.insert(0, str(start[i]))
+            sp.pack(side="left")
+            spins.append(sp)
+
+        def ghz(r):
+            return f"{r / 10:.1f} GHz"
+
+        def refresh():
+            try:
+                now = cp.turbo_ratios()
+            except OSError as e:
+                info.config(text=f"讀取失敗：{e}")
+                return
+            info.config(text=(f"基本倍頻 {base}（{ghz(base)}）｜ 原廠 {'/'.join(map(str, fac))}\n"
+                              f"目前 {'/'.join(map(str, now))} ＝ 1 核最高 {ghz(now[0])}、"
+                              f"4 核 {ghz(now[3])}\n"
+                              f"可調整：{'是' if prog else '否（BIOS 未開放超頻）'}"))
+
+        def apply(values=None):
+            try:
+                vals = validate_turbo_ratios(values or [int(sp.get()) for sp in spins], fac)
+            except ValueError as e:
+                messagebox.showerror(APP_NAME, f"設定錯誤：{e}", parent=win)
+                return
+            if values is None and any(v > x for v, x in zip(vals, fac)) and not messagebox.askyesno(
+                    APP_NAME, "超頻會提高 CPU 電壓、溫度與耗電，T430 的散熱有限。\n\n"
+                              "建議每次只加 1，並用 Cinebench 等燒機 10 分鐘確認穩定；"
+                              "不穩定時可能當機或藍屏，重新開機就會恢復原廠倍頻。\n\n要繼續嗎？",
+                    parent=win):
+                return
+            try:
+                got = cp.set_turbo_ratios(vals)
+            except OSError as e:
+                messagebox.showerror(APP_NAME, f"套用失敗：{e}", parent=win)
+                return
+            if got != vals:
+                messagebox.showwarning(APP_NAME, f"CPU 只接受 {'/'.join(map(str, got))}"
+                                                 "（已達上限或 BIOS 限制）。", parent=win)
+            self.cfg["turbo_ratios"] = None if values else got
+            save_config(self.cfg)
+            for sp, v in zip(spins, got):
+                sp.delete(0, "end")
+                sp.insert(0, str(v))
+            refresh()
+            self.flash(f"Turbo 倍頻已設為 {'/'.join(map(str, got))}")
+
+        b1 = self._button(row, "套用", apply)
+        b1.pack(side="left", padx=(P(10), 0))
+        b2 = self._button(row, "還原原廠值", lambda: apply(list(fac)))
+        b2.pack(side="left", padx=(P(6), 0))
+        auto = tk.BooleanVar(value=self.cfg["turbo_apply_on_start"])
+        cb = tk.Checkbutton(f, text="程式啟動時自動套用（重開機後 CPU 會恢復原廠倍頻）",
+                            variable=auto, command=lambda: (self.cfg.__setitem__(
+                                "turbo_apply_on_start", bool(auto.get())), save_config(self.cfg)),
+                            bg=CARD, fg=FG, selectcolor=CARD2, activebackground=CARD,
+                            activeforeground=FG, font=(self.font, 9), anchor="w",
+                            highlightthickness=0, disabledforeground=MUTED)
+        cb.pack(fill="x", padx=P(8))
+        if not prog:
+            for w in spins + [b1, b2, cb]:
+                w.config(state="disabled")
+            note(f, "BIOS 沒有開放調整 Turbo 倍頻。刷過 1vyrain 的機器，可在 BIOS 進階選單中"
+                    "尋找超頻（OverClocking）相關選項並啟用。", YELLOW)
+        note(f, f"每個數值最多比原廠高 {TURBO_MAX_BINS}，核心越多倍頻需相同或越低。"
+                "建議每次只加 1 並燒機確認穩定。若自動套用後 3 分鐘內當機，下次啟動會自動略過並提醒你。")
+        refresh()
 
     # ---------------- 電池溫度診斷 ----------------
     def open_battery_diag(self):
@@ -3663,6 +3812,38 @@ def main():
                 cpu_power.set_limits(cfg["pl1"], cfg["pl2"])
         except (OSError, ValueError) as e:
             cpu_power_err = f"套用功率上限失敗：{e}"
+        try:
+            if cfg["turbo_factory"] is None:       # 原廠倍頻（尚未修改過時讀到的值）
+                cfg["turbo_factory"] = cpu_power.turbo_ratios()
+                save_config(cfg)
+            if cfg["turbo_apply_on_start"] and cfg["turbo_ratios"]:
+                if cfg["turbo_apply_pending"]:
+                    # 上次自動套用後沒撐過 3 分鐘：可能不穩定導致當機，這次不套用
+                    cfg["turbo_apply_on_start"] = False
+                    cfg["turbo_apply_pending"] = False
+                    save_config(cfg)
+                    warn = warn or ("上次開機自動套用 Turbo 倍頻後，系統可能在 3 分鐘內當機或重開。\n"
+                                    "為了避免開機當機循環，這次沒有套用，並已關閉「啟動時自動套用」。\n"
+                                    "請在「CPU 效能」視窗把倍頻調低後再試。")
+                elif cpu_power.platform_info()["programmable"]:
+                    cfg["turbo_apply_pending"] = True
+                    save_config(cfg)
+                    cpu_power.set_turbo_ratios(validate_turbo_ratios(cfg["turbo_ratios"],
+                                                                     cfg["turbo_factory"]))
+
+                    def mark_stable():
+                        time.sleep(180)
+                        cfg["turbo_apply_pending"] = False
+                        save_config(cfg)
+                    threading.Thread(target=mark_stable, daemon=True).start()
+
+                    def clean_exit():           # 正常結束 = 沒有當機，清除標記
+                        if cfg["turbo_apply_pending"]:
+                            cfg["turbo_apply_pending"] = False
+                            save_config(cfg)
+                    atexit.register(clean_exit)
+        except (OSError, ValueError) as e:
+            cpu_power_err = cpu_power_err or f"套用 Turbo 倍頻失敗：{e}"
 
     controller = FanController(hw, cfg)
     monitor = Monitor(hw, cpu, battery, controller, cfg)
