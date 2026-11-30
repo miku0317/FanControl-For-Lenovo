@@ -1,10 +1,13 @@
 @echo off
+setlocal EnableDelayedExpansion
 chcp 65001 >nul
 rem 用 PyInstaller 打包成單一 exe（雙擊即會跳出 UAC 要求管理員權限）
 cd /d "%~dp0"
 python -m pip install --upgrade pyinstaller || goto :err
 set ADDBIN=
 if exist inpoutx64.dll set ADDBIN=--add-binary "inpoutx64.dll;."
+rem PawnIO 官方簽章模組（從 github.com/namazso/PawnIO.Modules/releases 取得），有就一併內嵌
+for %%M in (IntelMSR.bin LpcThinkpadEC.bin LpcACPIEC.bin) do if exist %%M set ADDBIN=!ADDBIN! --add-binary "%%M;."
 python -m PyInstaller --noconfirm --onefile --windowed --uac-admin --name FanControl %ADDBIN% fancontrol.py || goto :err
 echo.
 echo 完成：dist\FanControl.exe

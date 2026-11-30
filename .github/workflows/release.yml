@@ -1,6 +1,7 @@
 # 版本號（fancontrol.py 的 VERSION）變更後推送到 main，就會自動：
 #   1. 從 Highrez 官方下載 InpOut（驗證 SHA-256），在 Windows 上用 PyInstaller
 #      打包 FanControl.exe（內嵌 inpoutx64.dll）
+#      另外從 PawnIO.Modules 官方 Release 下載已簽章的 PawnIO 模組（驗證 SHA-256）一併內嵌
 #   2. 建立 GitHub Release（標籤 vX.Y.Z，說明取自 CHANGELOG.md）
 #   3. 上傳 FanControl.exe 與 FanControl.zip
 # 檔名固定，因此 README 的「下載最新版」連結永遠指向最新版本。
@@ -62,12 +63,18 @@ jobs:
           $subject = if ($sig.SignerCertificate) { $sig.SignerCertificate.Subject } else { "(none)" }
           Write-Output "::notice title=InpOut signature::status=$($sig.Status) signer=$subject"
 
+      - name: 下載並驗證 PawnIO 模組（namazso/PawnIO.Modules 官方簽章版）
+        id: pawnio
+        if: steps.ver.outputs.exists == 'false'
+        run: python .github/scripts/fetch_pawnio_modules.py
+
       - name: 打包 exe
         if: steps.ver.outputs.exists == 'false'
         run: |
           python -m pip install --upgrade pip pyinstaller
           python -m PyInstaller --noconfirm --onefile --windowed --uac-admin --name FanControl \
-            --add-binary "inpoutx64.dll;." fancontrol.py
+            --add-binary "inpoutx64.dll;." --add-binary "IntelMSR.bin;." \
+            --add-binary "LpcThinkpadEC.bin;." --add-binary "LpcACPIEC.bin;." fancontrol.py
 
       - name: 製作 zip 與發佈說明
         if: steps.ver.outputs.exists == 'false'
@@ -77,12 +84,15 @@ jobs:
           mkdir -p FanControl
           cp dist/FanControl.exe inpoutx64.dll README.md CHANGELOG.md FanControl/
           if [ -f InpOut-ReadMe.txt ]; then cp InpOut-ReadMe.txt FanControl/; fi
+          cp PawnIO-Modules-COPYING.txt FanControl/
           cp dist/FanControl.exe ./FanControl.exe
           python -m zipfile -c FanControl.zip FanControl/
           python .github/scripts/release_notes.py "$VERSION" notes.md
 
       - name: 建立 GitHub Release
-        if: steps.ver.outputs.exists == 'false' && steps.inpout.outputs.pinned == 'true'
+        if: >-
+          steps.ver.outputs.exists == 'false' && steps.inpout.outputs.pinned == 'true' &&
+          steps.pawnio.outputs.pinned == 'true'
         env:
           VERSION: ${{ steps.ver.outputs.version }}
         run: |

@@ -11,7 +11,9 @@ Lenovo ThinkPad 的風扇控制與系統監控程式（Windows 10 / 11，圖形�
 - [只下載 FanControl.exe](https://github.com/miku0317/fancontrol-for-lenovo/releases/latest/download/FanControl.exe)
 - [所有版本與更新說明](https://github.com/miku0317/fancontrol-for-lenovo/releases)
 
-`FanControl.exe` 已內含 [InpOut32/64](https://www.highrez.co.uk/downloads/inpout32/) 驅動（`inpoutx64.dll`），**下載單一 exe 就能直接使用**，不需要另外下載任何東西。
+`FanControl.exe` 已內含所需的驅動元件，**下載單一 exe 就能直接使用**。
+
+**建議另外安裝 [PawnIO](https://pawnio.eu/)**（免費、有數位簽章的硬體存取驅動，LibreHardwareMonitor、OpenRGB 等軟體也使用它）：裝了之後，風扇控制會改用 ThinkPad 專用的 EC 介面（不和 Windows 搶同一組 EC 埠，更穩定），也能使用「CPU 效能」的功率上限功能。沒裝 PawnIO 時會自動改用內附的 InpOut。
 
 ![FanControl 介面](screenshot.png)
 
@@ -60,7 +62,7 @@ Lenovo ThinkPad 的風扇控制與系統監控程式（Windows 10 / 11，圖形�
 CPU 效能（標題列「CPU 效能」按鈕）：
 - **Turbo Boost 開關**與**最大處理器狀態**：使用 Windows 電源計畫設定，不需要額外驅動。關閉 Turbo 可明顯降低溫度、噪音與耗電。可選擇與安靜／平衡／效能連動（安靜 = 關閉 Turbo）。
 - **實際 CPU 頻率**：顯示在 CPU 使用率卡片與 CPU 效能視窗。
-- **功率上限 PL1／PL2（進階）**：可讀取與調整 CPU 功率上限、顯示即時 CPU 功耗與降頻原因（溫度／PROCHOT／功率上限）。需要 **WinRing0**（`WinRing0x64.dll` 與 `WinRing0x64.sys` 放在程式資料夾；本專案不內附，因為 Windows Defender 常把它判定為有風險的驅動）。BIOS 鎖定時無法修改；設定在重新開機後會被 BIOS 還原，可勾選「程式啟動時自動套用」。
+- **功率上限 PL1／PL2（進階）**：可讀取與調整 CPU 功率上限、顯示即時 CPU 功耗與降頻原因（溫度／PROCHOT／功率上限）。需要安裝 **[PawnIO](https://pawnio.eu/)**（程式已內含 PawnIO 的 IntelMSR 模組）。也支援舊的 WinRing0，但它有已知安全漏洞（CVE-2020-14979）、會被 Windows Defender 封鎖，不建議使用，本專案也不提供下載。BIOS 鎖定時無法修改；設定在重新開機後會被 BIOS 還原，可勾選「程式啟動時自動套用」。
 - **降壓**：ThinkPad T430 等第三代 Intel CPU（Ivy Bridge）沒有軟體電壓偏移介面（從第四代才有），因此無法降壓；真正的超頻也只有 XM 極致版 CPU 才能調倍頻。
 
 安全機制：
@@ -73,13 +75,19 @@ CPU 效能（標題列「CPU 效能」按鈕）：
 
 ## 安裝
 
-**一般使用者**：從上方「快速下載」取得 `FanControl.exe`，雙擊執行並同意系統管理員權限即可。
+**一般使用者**：
+1. （建議）安裝 [PawnIO](https://pawnio.eu/)。
+2. 從上方「快速下載」取得 `FanControl.exe`，雙擊執行並同意系統管理員權限即可。
+
+標題列會顯示目前使用的驅動，例如「EC 已連線（PawnIO・ThinkPad EC 介面）」。
+
+程式存取 EC 的優先順序：PawnIO・ThinkPad EC 介面（0x1600）→ PawnIO・標準 ACPI EC（0x62/0x66）→ InpOut → WinRing0。
 
 **從原始碼執行**：
 
 1. 安裝 [Python 3.8 以上版本](https://www.python.org/downloads/windows/)（64 位元），安裝時勾選 *Add python.exe to PATH*。Tkinter 已內建，**不需要安裝其他套件**。
 2. 下載 [**InpOut32/64**](https://www.highrez.co.uk/downloads/inpout32/)（Highrez 的 *InpOutBinaries*），把壓縮檔裡 `x64` 資料夾中的 **`inpoutx64.dll`** 複製到 `fancontrol.py` 同一個資料夾。
-   - 也可以改用 `WinRing0x64.dll` 加 `WinRing0x64.sys`（程式會自動偵測）。
+   - 或安裝 PawnIO，並把 [PawnIO.Modules 0.2.12](https://github.com/namazso/PawnIO.Modules/releases/tag/0.2.12) 中的 `LpcThinkpadEC.bin`、`LpcACPIEC.bin`、`IntelMSR.bin` 放到同一個資料夾。
 3. 雙擊 `run.bat`（或 `python fancontrol.py`），同意 UAC 的系統管理員權限要求。
 
 > 如果沒有放 DLL，或沒有系統管理員權限，程式仍會啟動，但只有**監控**功能（CPU 溫度改由 ACPI 熱區讀取），風扇控制會停用。
@@ -90,7 +98,9 @@ CPU 效能（標題列「CPU 效能」按鈕）：
 
 ## ⚠ 驅動程式被 Windows 封鎖時
 
-存取 EC 需要能讀寫 I/O port 的核心驅動。Windows 11 的 **核心隔離 → 記憶體完整性（HVCI）**，以及「易受攻擊的驅動程式封鎖清單」，可能會擋下 InpOut／WinRing0 的驅動，Windows Defender 也可能把 WinRing0 判定為威脅。這種情況下程式會提示「EC 驅動無法啟動」，並以僅監控模式執行。
+存取 EC 需要能讀寫 I/O port 的核心驅動。Windows 11 的 **核心隔離 → 記憶體完整性（HVCI）**，以及「易受攻擊的驅動程式封鎖清單」，可能會擋下 InpOut／WinRing0 的驅動，Windows Defender 也會把 WinRing0 判定為威脅。這種情況下程式會提示「EC 驅動無法啟動」，並以僅監控模式執行。
+
+**解決方法：安裝 [PawnIO](https://pawnio.eu/)**。它有正式的數位簽章，只允許經過簽章的模組存取特定硬體（例如 ThinkPad EC 模組只能存取 0x1600–0x161F），不會被上述機制封鎖。
 
 要不要關閉這些保護請自行評估：這類驅動允許任何有管理員權限的程式直接存取硬體，有一定的安全風險。
 
@@ -161,3 +171,4 @@ CHANGELOG.md      更新紀錄
 ## 第三方元件
 
 - **InpOut32/64**（`inpoutx64.dll`）：由 Highrez（Phil Gibbons）維護，原作者 Logix4u，以免費軟體形式提供。版權屬原作者所有。發佈版的 exe／zip 內含的是建置時從 [Highrez 官方網站](https://www.highrez.co.uk/downloads/inpout32/) 下載的原始檔案，並以 SHA-256（記錄於 `.github/inpoutx64.sha256`）驗證未被竄改。本專案的原始碼不包含這個 DLL。
+- **PawnIO 模組**（`IntelMSR.bin`、`LpcThinkpadEC.bin`、`LpcACPIEC.bin`）：來自 [namazso/PawnIO.Modules](https://github.com/namazso/PawnIO.Modules) 0.2.12 版的官方簽章檔，授權為 LGPL-2.1（全文見發佈檔中的 `PawnIO-Modules-COPYING.txt`）。建置時從官方 Release 下載，並以 SHA-256（記錄於 `.github/pawnio_modules.sha256`）驗證。PawnIO 驅動本身需由使用者自行從 [pawnio.eu](https://pawnio.eu/) 安裝。

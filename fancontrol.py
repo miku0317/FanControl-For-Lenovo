@@ -43,7 +43,7 @@ from tkinter import font as tkfont
 from tkinter import messagebox
 
 APP_NAME = "FanControl"
-VERSION = "1.9.0"   # 發佈新版請用 release.py 更新
+VERSION = "1.10.0"   # 發佈新版請用 release.py 更新
 IS_WIN = sys.platform == "win32"
 IS_64 = ctypes.sizeof(ctypes.c_void_p) == 8
 
@@ -387,15 +387,53 @@ class ECError(Exception):
     pass
 
 
+class ECLock:
+    """EC 存取鎖：程式內的可重入鎖 + Windows 全域具名互斥鎖「Access_EC」。
+    後者是 PawnIO 模組要求的慣例，用來和其他硬體監控工具協調，避免同時操作 EC。"""
+
+    def __init__(self):
+        self._r = threading.RLock()
+        self._held = []
+        self._h = None
+        if IS_WIN:
+            k = self._k = ctypes.WinDLL("kernel32", use_last_error=True)
+            k.CreateMutexW.restype = c_void_p
+            k.CreateMutexW.argtypes = [c_void_p, ctypes.c_int, ctypes.c_wchar_p]
+            k.OpenMutexW.restype = c_void_p
+            k.OpenMutexW.argtypes = [u32, ctypes.c_int, ctypes.c_wchar_p]
+            k.WaitForSingleObject.argtypes = [c_void_p, u32]
+            k.WaitForSingleObject.restype = u32
+            k.ReleaseMutex.argtypes = [c_void_p]
+            self._h = (k.CreateMutexW(None, 0, "Global\\Access_EC")
+                       or k.OpenMutexW(0x00100001, 0, "Global\\Access_EC"))
+
+    def __enter__(self):
+        self._r.acquire()
+        got = False
+        if self._h:
+            # 0 = 取得、0x80 = 前一個擁有者異常結束（仍算取得）；逾時就照常進行，不讓風扇控制卡住
+            got = self._k.WaitForSingleObject(self._h, 500) in (0, 0x80)
+        self._held.append(got)
+        return self
+
+    def __exit__(self, *exc):
+        if self._held.pop():
+            self._k.ReleaseMutex(self._h)
+        self._r.release()
+
+
 class EmbeddedController:
-    def __init__(self, io):
+    """ACPI EC 協定。預設用標準埠 0x62/0x66；ThinkPad 的第二組介面為 0x1600/0x1604。"""
+
+    def __init__(self, io, data=EC_DATA, cmd=EC_CMD):
         self.io = io
-        self.lock = threading.RLock()   # 可重入：電池資料頁掃描需要連續持有
+        self.data, self.cmd = data, cmd
+        self.lock = ECLock()            # 可重入：電池資料頁掃描需要連續持有
 
     def _wait(self, mask, want, timeout=0.05):
         end = time.perf_counter() + timeout
         while True:
-            if (self.io.inb(EC_CMD) & mask) == want:
+            if (self.io.inb(self.cmd) & mask) == want:
                 return True
             if time.perf_counter() > end:
                 return False
@@ -404,8 +442,8 @@ class EmbeddedController:
         # 等待 Windows ACPI 驅動完成可能進行中的交易
         if self._wait(EC_IBF | EC_OBF, 0, 0.05):
             return True
-        if self.io.inb(EC_CMD) & EC_OBF:   # 殘留資料，讀掉
-            self.io.inb(EC_DATA)
+        if self.io.inb(self.cmd) & EC_OBF:   # 殘留資料，讀掉
+            self.io.inb(self.data)
         return self._wait(EC_IBF, 0, 0.05)
 
     def read(self, addr):
@@ -413,13 +451,13 @@ class EmbeddedController:
             for _ in range(5):
                 if not self._idle():
                     continue
-                self.io.outb(EC_CMD, EC_RD)
+                self.io.outb(self.cmd, EC_RD)
                 if not self._wait(EC_IBF, 0):
                     continue
-                self.io.outb(EC_DATA, addr)
+                self.io.outb(self.data, addr)
                 if not self._wait(EC_OBF, EC_OBF):
                     continue
-                return self.io.inb(EC_DATA)
+                return self.io.inb(self.data)
                 # （不會到這裡）
             raise ECError(f"EC 讀取逾時 0x{addr:02X}")
 
@@ -428,17 +466,156 @@ class EmbeddedController:
             for _ in range(5):
                 if not self._idle():
                     continue
-                self.io.outb(EC_CMD, EC_WR)
+                self.io.outb(self.cmd, EC_WR)
                 if not self._wait(EC_IBF, 0):
                     continue
-                self.io.outb(EC_DATA, addr)
+                self.io.outb(self.data, addr)
                 if not self._wait(EC_IBF, 0):
                     continue
-                self.io.outb(EC_DATA, value)
+                self.io.outb(self.data, value)
                 if not self._wait(EC_IBF, 0):
                     continue
                 return
             raise ECError(f"EC 寫入逾時 0x{addr:02X}")
+
+
+# ---------------- PawnIO（有數位簽章的硬體存取驅動） ----------------
+PAWNIO_DEVICE = r"\\?\GLOBALROOT\Device\PawnIO"
+IOCTL_PIO_LOAD_BINARY = (41394 << 16) | (0x821 << 2)
+IOCTL_PIO_EXECUTE_FN = (41394 << 16) | (0x841 << 2)
+PAWNIO_DOWNLOAD_URL = "https://pawnio.eu/"
+
+
+class PawnIOError(Exception):
+    pass
+
+
+def pawnio_version():
+    """已安裝的 PawnIO 版本字串；未安裝回傳 None。"""
+    if not IS_WIN:
+        return None
+    import winreg
+    for view in (0, winreg.KEY_WOW64_64KEY):
+        try:
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE,
+                                r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\PawnIO",
+                                0, winreg.KEY_READ | view) as k:
+                return str(winreg.QueryValueEx(k, "DisplayVersion")[0])
+        except OSError:
+            continue
+    return None
+
+
+def _to_i64(v):
+    v &= 0xFFFFFFFFFFFFFFFF
+    return v - (1 << 64) if v >= 1 << 63 else v
+
+
+class PawnIOModule:
+    """開啟 PawnIO 驅動並載入一個官方簽章模組（每個 handle 一個模組），之後以函式名稱呼叫。"""
+
+    def __init__(self, filename):
+        path = next((os.path.join(d, filename) for d in search_dirs()
+                     if os.path.isfile(os.path.join(d, filename))), None)
+        if not path:
+            raise PawnIOError(f"找不到模組 {filename}")
+        with open(path, "rb") as f:
+            blob = f.read()
+        k = self.k = ctypes.WinDLL("kernel32", use_last_error=True)
+        k.CreateFileW.argtypes = [ctypes.c_wchar_p, u32, u32, c_void_p, u32, u32, c_void_p]
+        k.CreateFileW.restype = c_void_p
+        k.DeviceIoControl.argtypes = [c_void_p, u32, c_void_p, u32, c_void_p, u32,
+                                      ctypes.POINTER(u32), c_void_p]
+        k.DeviceIoControl.restype = ctypes.c_int
+        k.CloseHandle.argtypes = [c_void_p]
+        h = k.CreateFileW(PAWNIO_DEVICE, 0xC0000000, 0x3, None, 3, 0x80, None)
+        if not h or h == c_void_p(-1).value:
+            raise PawnIOError("無法開啟 PawnIO 驅動（未安裝、未啟動或沒有系統管理員權限）")
+        self.h = h
+        self.lock = threading.Lock()
+        buf = ctypes.create_string_buffer(blob, len(blob))
+        ret = u32()
+        if not k.DeviceIoControl(h, IOCTL_PIO_LOAD_BINARY, ctypes.addressof(buf), len(blob),
+                                 None, 0, ctypes.byref(ret), None):
+            err = ctypes.get_last_error()
+            k.CloseHandle(h)
+            self.h = None
+            raise PawnIOError(f"載入 {filename} 失敗（錯誤 {err}：{ctypes.FormatError(err).strip()}）")
+        self.name = filename
+
+    def execute(self, fn, inputs=(), out_n=0):
+        import struct
+        data = fn.encode("ascii")[:31].ljust(32, b"\0") + struct.pack(
+            f"<{len(inputs)}q", *[_to_i64(v) for v in inputs])
+        inbuf = ctypes.create_string_buffer(data, len(data))
+        outbuf = ctypes.create_string_buffer(max(8, 8 * out_n))
+        ret = u32()
+        with self.lock:
+            ok = self.k.DeviceIoControl(self.h, IOCTL_PIO_EXECUTE_FN, ctypes.addressof(inbuf),
+                                        len(data), ctypes.addressof(outbuf) if out_n else None,
+                                        8 * out_n, ctypes.byref(ret), None)
+        if not ok:
+            err = ctypes.get_last_error()
+            raise OSError(err, f"PawnIO {fn} 失敗：{ctypes.FormatError(err).strip()}")
+        n = ret.value // 8
+        return list(struct.unpack(f"<{n}q", outbuf.raw[:8 * n]))
+
+    def close(self):
+        if getattr(self, "h", None):
+            self.k.CloseHandle(self.h)
+            self.h = None
+
+
+class PawnIOPorts:
+    """以 PawnIO 的埠讀寫模組（LpcThinkpadEC／LpcACPIEC）提供 inb/outb。"""
+
+    def __init__(self, module, label):
+        self.m, self.backend = module, label
+
+    def inb(self, port):
+        return self.m.execute("ioctl_pio_read", [port], 1)[0] & 0xFF
+
+    def outb(self, port, value):
+        self.m.execute("ioctl_pio_write", [port, value & 0xFF], 0)
+
+    def close(self):
+        self.m.close()
+
+
+def open_ec():
+    """依序嘗試可用的 EC 存取方式，回傳 (EmbeddedController, 說明文字)：
+    1. PawnIO・ThinkPad 專用 EC 介面（0x1600，不與 Windows ACPI 驅動共用埠，最安全）
+    2. PawnIO・標準 ACPI EC（0x62/0x66）
+    3. InpOut／WinRing0（舊方式）"""
+    errors = []
+    if IS_WIN and pawnio_version():
+        for module, data, cmd, label in (
+                ("LpcThinkpadEC.bin", 0x1600, 0x1604, "PawnIO・ThinkPad EC 介面"),
+                ("LpcACPIEC.bin", EC_DATA, EC_CMD, "PawnIO・ACPI EC")):
+            try:
+                io = PawnIOPorts(PawnIOModule(module), label)
+                ec = EmbeddedController(io, data, cmd)
+                try:
+                    ec.read(FAN_REG)                     # 連線測試
+                    t = ec.read(0x78)
+                    if not 0 < t < 0x80:
+                        raise ECError(f"CPU 溫度讀值異常（{t}）")
+                except ECError:
+                    io.close()
+                    raise
+                return ec, label
+            except (PawnIOError, ECError, OSError) as e:
+                errors.append(f"{label}：{e}")
+    elif IS_WIN:
+        errors.append("未安裝 PawnIO")
+    try:
+        io = PortIO()
+        ec = EmbeddedController(io)
+        ec.read(FAN_REG)
+        return ec, io.backend
+    except (PortIOError, ECError) as e:
+        errors.append(str(e))
+    raise PortIOError("\n".join(errors))
 
 
 def fan_reg_matches(want, reg):
@@ -475,12 +652,12 @@ def _valid_temp(v):
 class ECHardware:
     can_control = True
 
-    def __init__(self, io):
-        self.io = io
-        self.ec = EmbeddedController(io)
-        self.name = f"EC 已連線（{io.backend}）"
+    def __init__(self, ec, label):
+        self.ec = ec
+        self.io = ec.io
+        self.backend = label
+        self.name = f"EC 已連線（{label}）"
         self.battery_pages = True     # main() 會依機型（是否為 ThinkPad）設定
-        self.ec.read(FAN_REG)   # 連線測試
 
     def read_temps(self):
         out = []
@@ -1078,9 +1255,32 @@ class CpuPower:
         self._last = (self.rd(self.MSR_PKG_ENERGY_STATUS) & 0xFFFFFFFF, time.monotonic())
         self.tdp = (self.rd(self.MSR_PKG_POWER_INFO) & 0x7FFF) * self.pu or None
 
+    backend = "WinRing0"
+
     @classmethod
     def open(cls):
-        dll = load_winring0()
+        """優先使用 PawnIO 的 IntelMSR 模組（有簽章），否則才用 WinRing0。"""
+        errors = []
+        if pawnio_version():
+            try:
+                m = PawnIOModule("IntelMSR.bin")
+
+                def prd(idx):
+                    return m.execute("ioctl_read_msr", [idx], 1)[0] & 0xFFFFFFFFFFFFFFFF
+
+                def pwr(idx, val):
+                    m.execute("ioctl_write_msr", [idx, val], 0)
+                p = cls(prd, pwr)
+                p.backend = "PawnIO"
+                return p
+            except (PawnIOError, OSError) as e:
+                errors.append(f"PawnIO：{e}")
+        else:
+            errors.append("未安裝 PawnIO")
+        try:
+            dll = load_winring0()
+        except PortIOError as e:
+            raise PortIOError("；".join(errors + [f"WinRing0：{e}"]))
 
         def rd(idx):
             lo, hi = u32(), u32()
@@ -2913,10 +3113,13 @@ class App:
         cp = m.cpu_power
         if not cp:
             note(f, f"目前無法使用：{m.cpu_power_err or '未載入'}", YELLOW)
-            note(f, "這個功能需要讀寫 CPU 暫存器（MSR）的驅動 WinRing0：把 WinRing0x64.dll 與 "
-                    "WinRing0x64.sys 放到程式同一個資料夾後重新開啟程式。注意：Windows Defender "
-                    "常會把 WinRing0 判定為有風險的驅動並封鎖，Windows 11 的「記憶體完整性」也會擋下它；"
-                    "是否要允許請自行評估。")
+            note(f, "這個功能需要能讀寫 CPU 暫存器（MSR）的驅動。建議安裝 PawnIO：它有數位簽章，"
+                    "LibreHardwareMonitor 等軟體也改用它，不會被 Windows Defender 封鎖。"
+                    "安裝後重新開啟本程式即可（程式已內含所需的 PawnIO 模組）。"
+                    "（舊的 WinRing0 有已知安全漏洞 CVE-2020-14979，不建議使用。）")
+            import webbrowser
+            self._button(f, "開啟 PawnIO 下載頁", lambda: webbrowser.open(PAWNIO_DOWNLOAD_URL)).pack(
+                anchor="w", padx=P(12), pady=(0, P(8)))
         else:
             info = tk.Label(f, text="", bg=CARD, fg=FG, font=(self.mono, 9), anchor="w",
                             justify="left")
@@ -2943,7 +3146,7 @@ class App:
                     info.config(text=f"讀取失敗：{e}")
                     return
                 fac = self.cfg["pl_factory"]
-                info.config(text=(f"TDP {tdp:g} W ｜ 目前 PL1 {L['pl1']:g} W、PL2 {L['pl2']:g} W、"
+                info.config(text=(f"驅動：{cp.backend} ｜ TDP {tdp:g} W ｜ 目前 PL1 {L['pl1']:g} W、PL2 {L['pl2']:g} W、"
                                   f"時間窗 {L['tau']:g} 秒 ｜ {'🔒 BIOS 已鎖定' if L['locked'] else '未鎖定'}"
                                   + (f"\n原廠值：PL1 {fac[0]:g} W、PL2 {fac[1]:g} W" if fac else "")))
                 for w in btns:
@@ -3323,10 +3526,10 @@ def watchdog_main(ppid):
     if not proc:
         return
     try:
-        io = PortIO()
+        ec, _ = open_ec()
     except PortIOError:
         return
-    ec = EmbeddedController(io)
+    io = ec.io
     hb = heartbeat_path(ppid)
 
     def restore():
@@ -3404,7 +3607,7 @@ def main():
                 raise UnsupportedModel(model)
             if not is_admin():
                 raise PortIOError("未以系統管理員身分執行")
-            hw = ECHardware(PortIO())
+            hw = ECHardware(*open_ec())
             hw.battery_pages = thinkpad       # 電池資料頁只在 ThinkPad 上使用
         except UnsupportedModel:
             hw = MonitorOnlyHardware(f"風扇控制停用：{model} 不是 ThinkPad，EC 配置不同")
@@ -3418,9 +3621,9 @@ def main():
             hw = MonitorOnlyHardware(f"風扇控制停用：{reason}")
             warn = warn or ("無法存取 ThinkPad EC，風扇控制已停用，只提供監控。\n\n"
                             f"原因：\n{e}\n\n"
-                            "請確認以系統管理員身分執行。若 Windows 的「記憶體完整性」"
-                            "擋下了 InpOut 驅動，請參閱 README。\n"
-                            "（從原始碼執行時，需把 inpoutx64.dll 放在程式同一個資料夾。）")
+                            "建議安裝 PawnIO（有數位簽章的硬體存取驅動，不會被 Windows Defender 封鎖）："
+                            f"{PAWNIO_DOWNLOAD_URL}\n安裝後重新開啟本程式即可。\n\n"
+                            "也請確認以系統管理員身分執行。")
         cpu = CpuUsage()
         try:
             battery = WinBatteryReader()

@@ -1,5 +1,13 @@
 # 更新紀錄
 
+## v1.10.0 — 2026-11-30
+
+- 支援 PawnIO（有數位簽章的硬體存取驅動，不會被 Windows Defender 封鎖）
+- 安裝 PawnIO 後，風扇控制改用 ThinkPad 專用 EC 介面（0x1600），不再和 Windows ACPI 驅動共用 EC 埠
+- CPU 功率上限改為優先使用 PawnIO 的 IntelMSR 模組，WinRing0 僅作為備援
+- EC 存取加入全域互斥鎖 Access_EC，和其他硬體監控工具協調
+- 發佈檔內含 PawnIO 官方簽章模組（PawnIO.Modules 0.2.12，LGPL-2.1）
+
 ## v1.9.0 — 2026-11-30
 
 - 新增「CPU 效能」視窗：Turbo Boost 開關、最大處理器狀態（Windows 電源設定，不需驅動）

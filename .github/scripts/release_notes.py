@@ -23,7 +23,7 @@ notes = f"""## 更新內容
 已內含 [InpOut32/64](https://www.highrez.co.uk/downloads/inpout32/)（Highrez 官方版本，建置時驗證 SHA-256），不需要另外下載。
 風扇控制只支援 **Lenovo ThinkPad**；其他機種會自動改為只監控。
 
-> 若 Windows 11 的「記憶體完整性」擋下 InpOut 驅動，程式會改為只監控，詳見 README。
+> **建議安裝 [PawnIO](https://pawnio.eu/)**（有數位簽章的硬體存取驅動）：風扇控制會改用 ThinkPad 專用 EC 介面，更穩定，也能使用 CPU 功率上限功能；也能避免 InpOut 被 Windows 11「記憶體完整性」擋下。
 
 > PyInstaller 打包的 exe 偶爾會被 Windows Defender / SmartScreen 誤判，出現「Windows 已保護您的電腦」時，按「其他資訊 → 仍要執行」。
 """
