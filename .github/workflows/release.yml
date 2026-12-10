@@ -3,7 +3,7 @@
 #      打包 FanControl.exe（內嵌 inpoutx64.dll）
 #      另外從 PawnIO.Modules 官方 Release 下載已簽章的 PawnIO 模組（驗證 SHA-256）一併內嵌
 #   2. 建立 GitHub Release（標籤 vX.Y.Z，說明取自 CHANGELOG.md）
-#   3. 上傳 FanControl.exe 與 FanControl.zip
+#   3. 上傳 FanControl.exe、FanControl.zip 與 Linux 版 FanControl-Linux.tar.gz
 # 檔名固定，因此 README 的「下載最新版」連結永遠指向最新版本。
 name: Release
 
@@ -88,6 +88,7 @@ jobs:
           cp dist/FanControl.exe ./FanControl.exe
           python -m zipfile -c FanControl.zip FanControl/
           python .github/scripts/release_notes.py "$VERSION" notes.md
+          python .github/scripts/make_linux_tarball.py
 
       - name: 建立 GitHub Release
         if: >-
@@ -96,7 +97,7 @@ jobs:
         env:
           VERSION: ${{ steps.ver.outputs.version }}
         run: |
-          gh release create "v$VERSION" FanControl.zip FanControl.exe \
+          gh release create "v$VERSION" FanControl.zip FanControl.exe FanControl-Linux.tar.gz \
             --title "FanControl v$VERSION" \
             --notes-file notes.md \
             --target "$GITHUB_SHA" \

@@ -1,6 +1,6 @@
 # FanControl-For-Lenovo
 
-Lenovo ThinkPad 的風扇控制與系統監控程式（Windows 10 / 11，圖形介面）。
+Lenovo ThinkPad 的風扇控制與系統監控程式（Windows 10 / 11 與 Linux，圖形介面）。
 
 [![最新版本](https://img.shields.io/github/v/release/miku0317/fancontrol-for-lenovo?label=%E6%9C%80%E6%96%B0%E7%89%88%E6%9C%AC&style=for-the-badge)](https://github.com/miku0317/fancontrol-for-lenovo/releases/latest)
 [![下載 FanControl.zip](https://img.shields.io/badge/%E4%B8%8B%E8%BC%89-FanControl.zip-e2231a?style=for-the-badge&logo=windows)](https://github.com/miku0317/fancontrol-for-lenovo/releases/latest/download/FanControl.zip)
@@ -9,6 +9,7 @@ Lenovo ThinkPad 的風扇控制與系統監控程式（Windows 10 / 11，圖形�
 
 - **[下載最新版 FanControl.zip](https://github.com/miku0317/fancontrol-for-lenovo/releases/latest/download/FanControl.zip)**（exe + 說明文件，建議）
 - [只下載 FanControl.exe](https://github.com/miku0317/fancontrol-for-lenovo/releases/latest/download/FanControl.exe)
+- **[Linux 版 FanControl-Linux.tar.gz](https://github.com/miku0317/fancontrol-for-lenovo/releases/latest/download/FanControl-Linux.tar.gz)**（安裝方式見下方「Linux」）
 - [所有版本與更新說明](https://github.com/miku0317/fancontrol-for-lenovo/releases)
 
 `FanControl.exe` 已內含所需的驅動元件，**下載單一 exe 就能直接使用**。
@@ -96,6 +97,45 @@ CPU 效能（標題列「CPU 效能」按鈕）：
 ### 打包成 exe（選用）
 
 執行 `build_exe.bat`，會產生 `dist\FanControl.exe`（雙擊時自動要求管理員權限）。如果資料夾裡有 `inpoutx64.dll`，會自動內嵌進 exe。
+
+## Linux
+
+Linux 版和 Windows 版是同一支程式、同樣的介面與功能，但改用核心的正式介面存取硬體：
+
+| 功能 | Linux 使用的介面 |
+|---|---|
+| 風扇控制、EC 溫度感測器 | `thinkpad_acpi`（`/proc/acpi/ibm/fan`、`thermal`），需要 `fan_control=1` |
+| 程式當掉時的保護 | `thinkpad_acpi` 看門狗：程式停止回應 30 秒，風扇自動交回 BIOS |
+| 電池電量／健康度／充放電 | `/sys/class/power_supply/BAT*` |
+| 電池溫度、循環次數 | `ec_sys`（經由核心 EC 驅動讀取 EC 電池資料頁，與 ACPI 同步） |
+| Turbo、最大處理器狀態、頻率 | cpufreq（`intel_pstate` 或 `acpi-cpufreq`） |
+| 功率上限、Turbo 倍頻、CPU 功耗 | `msr` 核心模組 |
+
+**安裝**
+
+1. 下載並解壓縮 [FanControl-Linux.tar.gz](https://github.com/miku0317/fancontrol-for-lenovo/releases/latest/download/FanControl-Linux.tar.gz)：
+
+   ```bash
+   tar xzf FanControl-Linux.tar.gz && cd FanControl-Linux
+   ```
+
+2. 執行安裝腳本：
+
+   ```bash
+   sudo ./install.sh
+   ```
+
+   腳本會安裝程式到 `/opt/fancontrol`、建立 `fancontrol` 指令與選單捷徑、安裝 root 小幫手的 polkit 規則，並設定 `thinkpad_acpi fan_control=1`、`ec_sys write_support=1` 與開機載入 `msr`、`ec_sys`。需要先安裝 Tkinter（Debian／Ubuntu：`sudo apt install python3-tk`；Fedora：`sudo dnf install python3-tkinter`；Arch：`sudo pacman -S tk`）。
+3. 重新開機（讓核心設定生效），從選單開啟「FanControl」，或執行 `fancontrol`。
+
+**權限設計**：圖形介面以一般使用者執行；需要 root 的硬體操作交給 `fancontrol --helper`（由 `pkexec` 啟動的 root 小幫手），它只接受白名單內的操作（風扇、溫度、電池資料頁、CPU 設定）。安裝腳本的 polkit 規則讓登入中的使用者不必輸入密碼；沒用安裝腳本時，啟動時會跳出一次密碼視窗。取消授權則只提供監控。
+
+**注意**
+
+- 啟用 Secure Boot 時，核心 lockdown 會禁止存取 MSR 與 `ec_sys` 寫入：功率上限、Turbo 倍頻、電池溫度無法使用，風扇控制不受影響。
+- Linux 版沒有系統匣圖示；「最小化」會縮到工作列。登入時自動啟動使用 `~/.config/autostart`。
+- 設定檔存在 `~/.config/fancontrol/fancontrol_config.json`。
+- 解除安裝：`sudo ./uninstall.sh`。
 
 ## ⚠ 驅動程式被 Windows 封鎖時
 

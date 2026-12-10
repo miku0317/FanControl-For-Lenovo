@@ -1,5 +1,12 @@
 # 更新紀錄
 
+## v1.12.0 — 2026-12-10
+
+- 新增 Linux 版：同一支程式與介面，使用 thinkpad_acpi 控制風扇、sysfs 讀取電池、ec_sys 讀取電池溫度、cpufreq 與 msr 調整 CPU
+- Linux 權限設計：圖形介面以一般使用者執行，硬體操作交給 pkexec 啟動的 root 小幫手（只接受白名單操作）
+- Linux 使用 thinkpad_acpi 看門狗：程式停止回應 30 秒，風扇自動交回 BIOS
+- 新增 linux/install.sh、uninstall.sh（安裝程式、polkit 規則與核心模組設定）；發佈檔新增 FanControl-Linux.tar.gz
+
 ## v1.11.0 — 2026-11-30
 
 - CPU 效能新增 Turbo 倍頻（超頻）：顯示與調整 1–4 核 Turbo 倍頻上限（需 PawnIO 與 BIOS 允許）

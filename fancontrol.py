@@ -43,8 +43,10 @@ from tkinter import font as tkfont
 from tkinter import messagebox
 
 APP_NAME = "FanControl"
-VERSION = "1.11.0"   # 發佈新版請用 release.py 更新
+VERSION = "1.12.0"   # 發佈新版請用 release.py 更新
 IS_WIN = sys.platform == "win32"
+IS_LINUX = sys.platform.startswith("linux")
+SYSROOT = os.environ.get("FANCONTROL_SYSROOT", "")   # 測試用：模擬的 /proc、/sys 所在目錄
 IS_64 = ctypes.sizeof(ctypes.c_void_p) == 8
 
 u8, u16, u32, i32 = ctypes.c_uint8, ctypes.c_uint16, ctypes.c_uint32, ctypes.c_int32
@@ -68,8 +70,27 @@ def search_dirs():
     return dirs
 
 
+def _sp(path):
+    return SYSROOT + path
+
+
+def _read(path, default=None):
+    try:
+        with open(_sp(path), encoding="utf-8", errors="replace") as f:
+            return f.read().strip()
+    except OSError:
+        return default
+
+
+def _write(path, text):
+    with open(_sp(path), "w") as f:
+        f.write(str(text))
+
+
 def is_admin():
     if not IS_WIN:
+        if os.environ.get("FANCONTROL_FAKE_ROOT") == "1" and SYSROOT:   # 只在模擬測試時生效
+            return True
         return hasattr(os, "geteuid") and os.geteuid() == 0
     try:
         return bool(ctypes.windll.shell32.IsUserAnAdmin())
@@ -147,6 +168,14 @@ DEFAULT_CONFIG = {
 
 
 def config_path():
+    if IS_LINUX:    # Linux 安裝在 /opt，一般使用者無法寫入 → 存到 ~/.config/fancontrol/
+        base = os.environ.get("XDG_CONFIG_HOME") or os.path.join(os.path.expanduser("~"), ".config")
+        d = os.path.join(base, "fancontrol")
+        try:
+            os.makedirs(d, exist_ok=True)
+        except OSError:
+            pass
+        return os.path.join(d, "fancontrol_config.json")
     return os.path.join(app_dir(), "fancontrol_config.json")
 
 
@@ -232,6 +261,11 @@ def validate_curve(points):
 # ════════════════════════════════════════════════════════════════════
 def detect_model():
     info = {"maker": "", "product": "", "version": "", "family": ""}
+    if IS_LINUX:
+        for key, name in (("maker", "sys_vendor"), ("product", "product_name"),
+                          ("version", "product_version"), ("family", "product_family")):
+            info[key] = _read(f"/sys/class/dmi/id/{name}", "") or ""
+        return info
     if not IS_WIN:
         return info
     import winreg
@@ -1431,6 +1465,519 @@ def demo_cpu_power():
 
 
 # ════════════════════════════════════════════════════════════════════
+#  Linux 後端：thinkpad_acpi（風扇／溫度／看門狗）、ec_sys（EC RAM）、sysfs（電池、cpufreq）、msr
+# ════════════════════════════════════════════════════════════════════
+PROC_FAN = "/proc/acpi/ibm/fan"
+PROC_THERMAL = "/proc/acpi/ibm/thermal"
+EC_SYS_IO = "/sys/kernel/debug/ec/ec0/io"
+
+
+def modprobe(name, *params):
+    """載入核心模組（需要 root；模擬測試時不執行）。"""
+    if SYSROOT or not IS_LINUX:
+        return False
+    try:
+        return subprocess.run(["modprobe", name, *params], capture_output=True,
+                              timeout=20).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def linux_cpu_temp():
+    """非 ThinkPad 時的 CPU 溫度：coretemp／k10temp 的 temp1，否則第一個 thermal_zone。"""
+    import glob
+    for d in sorted(glob.glob(_sp("/sys/class/hwmon/hwmon*"))):
+        try:
+            with open(os.path.join(d, "name")) as f:
+                if f.read().strip() not in ("coretemp", "k10temp", "zenpower"):
+                    continue
+            with open(os.path.join(d, "temp1_input")) as f:
+                return round(int(f.read()) / 1000)
+        except (OSError, ValueError):
+            continue
+    v = _read("/sys/class/thermal/thermal_zone0/temp")
+    return round(int(v) / 1000) if v and v.lstrip("-").isdigit() else None
+
+
+class LinuxECRam:
+    """透過核心 ec_sys 模組讀寫 EC RAM。存取經過核心 EC 驅動，會與 ACPI 同步，不會互搶。"""
+
+    def __init__(self):
+        if not os.path.exists(_sp(EC_SYS_IO)):
+            modprobe("ec_sys", "write_support=1")
+        if not os.path.exists(_sp(EC_SYS_IO)):
+            raise OSError("找不到 ec_sys（/sys/kernel/debug/ec/ec0/io）")
+        self.lock = threading.RLock()
+        self.io = self
+        self.writable = (_read("/sys/module/ec_sys/parameters/write_support", "N") or "N")[:1] in "Yy1"
+        self.read(FAN_REG)                     # 連線測試
+
+    def read(self, addr):
+        with self.lock:
+            try:
+                with open(_sp(EC_SYS_IO), "rb") as f:
+                    f.seek(addr)
+                    b = f.read(1)
+            except OSError as e:
+                raise ECError(f"ec_sys 讀取失敗：{e}")
+        if len(b) != 1:
+            raise ECError(f"ec_sys 讀取 0x{addr:02X} 失敗")
+        return b[0]
+
+    def write(self, addr, value):
+        if not self.writable:
+            raise ECError("ec_sys 未開啟寫入（需要 modprobe ec_sys write_support=1）")
+        with self.lock:
+            try:
+                with open(_sp(EC_SYS_IO), "r+b") as f:
+                    f.seek(addr)
+                    f.write(bytes([value & 0xFF]))
+            except OSError as e:
+                raise ECError(f"ec_sys 寫入失敗：{e}")
+
+    def close(self):
+        pass
+
+
+class LinuxThinkpadHardware(ECHardware):
+    """Linux：風扇與溫度走 thinkpad_acpi（/proc/acpi/ibm/fan、thermal），並啟用它的看門狗；
+    電池資料頁與 EC 原始值走 ec_sys。"""
+    WATCHDOG_SEC = 30
+
+    def __init__(self, thinkpad=True):
+        fan = _read(PROC_FAN)
+        if fan is None:
+            raise ECError("找不到 /proc/acpi/ibm/fan（thinkpad_acpi 未載入）")
+        self.battery_pages = thinkpad
+        self.backend = "thinkpad_acpi"
+        self._last = None
+        root = is_admin()
+        controllable = "commands:" in fan            # fan_control=1 時才會列出可用指令
+        self.can_control = root and controllable
+        if not root:
+            self.reason = "風扇控制停用：需要 root 權限（root 小幫手未啟動）"
+        elif not controllable:
+            self.reason = ("風扇控制停用：thinkpad_acpi 未啟用 fan_control=1。請執行 linux/install.sh，"
+                           "或在 /etc/modprobe.d/ 加入「options thinkpad_acpi fan_control=1」後重新開機")
+        else:
+            self.reason = ""
+        self.ec = None
+        if root:
+            try:
+                self.ec = LinuxECRam()
+            except (OSError, ECError):
+                self.ec = None
+        self.io = self.ec
+        label = "thinkpad_acpi" + ("＋ec_sys" if self.ec else "")
+        self.name = f"EC 已連線（{label}）" if self.can_control else "僅監控模式（風扇控制停用）"
+        if self.can_control:
+            self._cmd(f"watchdog {self.WATCHDOG_SEC}")
+
+    def _cmd(self, text):
+        try:
+            _write(PROC_FAN, text)
+        except OSError as e:
+            raise ECError(f"thinkpad_acpi 指令「{text}」失敗：{e}")
+
+    def read_temps(self):
+        vals = (_read(PROC_THERMAL) or "").split(":", 1)[-1].split()
+        out = []
+        for v in vals[:8]:
+            try:
+                n = int(v)
+            except ValueError:
+                n = -128
+            out.append(n if 0 < n < 0x80 else None)        # -128 = 沒有這個感測器
+        return out + [None] * (8 - len(out))
+
+    def read_reg(self, reg):
+        if self.ec:
+            try:
+                return _valid_temp(self.ec.read(reg))
+            except ECError:
+                return None
+        return self.read_temps()[reg - 0x78] if 0x78 <= reg <= 0x7F else None
+
+    def read_fan(self):
+        d = {}
+        for line in (_read(PROC_FAN) or "").splitlines():
+            k, _, v = line.partition(":")
+            d.setdefault(k.strip(), v.strip())
+        spd, lvl = d.get("speed", ""), d.get("level", "")
+        rpm = int(spd) if spd.isdigit() else None
+        if lvl == "auto":
+            reg = FAN_AUTO
+        elif lvl in ("full-speed", "disengaged"):
+            reg = FAN_FULL
+        else:
+            reg = int(lvl) if lvl.isdigit() else None
+        return reg, rpm
+
+    def write_fan(self, raw):
+        if not self.can_control:
+            raise ECError(self.reason or "無法控制風扇")
+        cmd = ("level auto" if raw & FAN_AUTO else "level full-speed" if raw & FAN_FULL
+               else f"level {raw & 7}")
+        self._cmd(cmd)
+        self._last = cmd
+
+    def keepalive(self):
+        """重送目前的風扇指令，重設 thinkpad_acpi 看門狗：本程式停止 30 秒，風扇就自動交回 BIOS。"""
+        if self.can_control and self._last and self._last != "level auto":
+            self._cmd(self._last)
+
+    def read_raw(self, addrs):
+        if self.ec:
+            return super().read_raw(addrs)
+        temps = self.read_temps()
+        return {a: (temps[a - 0x78] if 0x78 <= a <= 0x7F else None) for a in addrs}
+
+    def read_battery_ec(self):
+        if not self.ec or not self.ec.writable:
+            return None
+        return super().read_battery_ec()
+
+    def scan_battery_pages(self, pages=range(0x10)):
+        if not self.ec or not self.ec.writable:
+            raise OSError("需要 ec_sys 寫入支援（sudo modprobe ec_sys write_support=1）")
+        return super().scan_battery_pages(pages)
+
+    def close(self):
+        if self.can_control:
+            try:
+                self._cmd("level auto")
+                self._cmd("watchdog 0")
+            except ECError:
+                pass
+
+
+class LinuxMonitorOnly(MonitorOnlyHardware):
+    def read_temps(self):
+        return [linux_cpu_temp()] + [None] * 7
+
+
+class LinuxCpuUsage:
+    def __init__(self):
+        self.prev = self._times()
+
+    @staticmethod
+    def _times():
+        v = [int(x) for x in (_read("/proc/stat") or "cpu 0 0 0 0").splitlines()[0].split()[1:]]
+        return v[3] + (v[4] if len(v) > 4 else 0), sum(v)      # (idle + iowait, 總計)
+
+    def read(self):
+        idle, total = self._times()
+        di, dt = idle - self.prev[0], total - self.prev[1]
+        self.prev = (idle, total)
+        return None if dt <= 0 else max(0.0, min(100.0, (dt - di) * 100.0 / dt))
+
+
+class LinuxCpuFreq:
+    def __init__(self):
+        import glob
+        import re
+        m = re.search(r"^model name\s*:\s*(.+)$", _read("/proc/cpuinfo", "") or "", re.M)
+        self.name = " ".join(m.group(1).split()) if m else ""
+        base = _read("/sys/devices/system/cpu/cpu0/cpufreq/base_frequency")
+        g = re.search(r"@\s*([\d.]+)\s*GHz", self.name)
+        if base and base.isdigit():
+            self.base_mhz = int(base) // 1000
+        elif g:
+            self.base_mhz = int(float(g.group(1)) * 1000)
+        else:
+            self.base_mhz = int(_read("/sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq", "0") or 0) // 1000
+        self.paths = sorted(glob.glob(_sp("/sys/devices/system/cpu/cpu[0-9]*/cpufreq/scaling_cur_freq")))
+        if not self.paths:
+            raise OSError("找不到 cpufreq")
+
+    def read(self):
+        vals = []
+        for p in self.paths:
+            try:
+                with open(p) as f:
+                    vals.append(int(f.read()))
+            except (OSError, ValueError):
+                pass
+        return sum(vals) / len(vals) / 1000.0 if vals else None
+
+
+class LinuxPowerSettings:
+    """Turbo 與最大處理器狀態：intel_pstate（no_turbo、max_perf_pct）或 acpi-cpufreq（boost、scaling_max_freq）。"""
+    PSTATE = "/sys/devices/system/cpu/intel_pstate"
+    BOOST = "/sys/devices/system/cpu/cpufreq/boost"
+
+    def __init__(self):
+        self.pstate = os.path.exists(_sp(self.PSTATE + "/no_turbo"))
+        if not self.pstate and not os.path.exists(_sp(self.BOOST)):
+            raise OSError("找不到 intel_pstate 或 cpufreq boost 介面")
+
+    def boost_mode(self):
+        if self.pstate:
+            return 0 if _read(self.PSTATE + "/no_turbo") == "1" else 2
+        return 2 if _read(self.BOOST) == "1" else 0
+
+    def set_boost_mode(self, value):
+        if self.pstate:
+            _write(self.PSTATE + "/no_turbo", "0" if value else "1")
+        else:
+            _write(self.BOOST, "1" if value else "0")
+
+    def max_state(self):
+        if self.pstate:
+            return int(_read(self.PSTATE + "/max_perf_pct", "100") or 100)
+        cur = int(_read("/sys/devices/system/cpu/cpu0/cpufreq/scaling_max_freq", "0") or 0)
+        top = int(_read("/sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq", "1") or 1)
+        return round(cur * 100 / top)
+
+    def set_max_state(self, pct):
+        import glob
+        pct = int(min(100, max(5, pct)))
+        if self.pstate:
+            _write(self.PSTATE + "/max_perf_pct", pct)
+            return
+        for d in glob.glob(_sp("/sys/devices/system/cpu/cpu[0-9]*/cpufreq")):
+            with open(os.path.join(d, "cpuinfo_max_freq")) as f:
+                top = int(f.read())
+            with open(os.path.join(d, "scaling_max_freq"), "w") as f:
+                f.write(str(top * pct // 100))
+
+
+def linux_cpu_power():
+    """以 msr 核心模組（/dev/cpu/0/msr）讀寫 CPU MSR，沿用 CpuPower 的功率上限與倍頻邏輯。"""
+    path = _sp("/dev/cpu/0/msr")
+    if not os.path.exists(path):
+        modprobe("msr")
+    fd = os.open(path, os.O_RDWR)
+
+    def rd(idx):
+        b = os.pread(fd, 8, idx)
+        if len(b) != 8:
+            raise OSError(f"讀取 MSR 0x{idx:X} 失敗")
+        return int.from_bytes(b, "little")
+
+    def wr(idx, val):
+        os.pwrite(fd, (val & 0xFFFFFFFFFFFFFFFF).to_bytes(8, "little"), idx)
+    p = CpuPower(rd, wr)
+    p.backend = "Linux msr"
+    return p
+
+
+class LinuxBatteryReader:
+    """讀取 /sys/class/power_supply/BAT*，轉成與 Windows 版相同的格式（mWh、mW、mV）。"""
+
+    def read(self):
+        import glob
+        ac_online = any((_read(p[len(SYSROOT):] if SYSROOT else p) or "0") == "1"
+                        for p in glob.glob(_sp("/sys/class/power_supply/A*/online")))
+        out = []
+        for d in sorted(glob.glob(_sp("/sys/class/power_supply/BAT*"))):
+            def r(name, d=d):
+                try:
+                    with open(os.path.join(d, name)) as f:
+                        return f.read().strip()
+                except OSError:
+                    return None
+
+            def num(name):
+                v = r(name)
+                return int(v) if v and v.lstrip("-").isdigit() else None
+            if r("present") == "0":
+                continue
+            vmin = num("voltage_min_design") or num("voltage_now")
+            if num("energy_full") is not None:
+                full, design, now = (num(n) for n in ("energy_full", "energy_full_design", "energy_now"))
+                to_mwh = 1000.0
+            else:   # 只回報 µAh 的電池：用設計電壓換算成能量
+                full, design, now = (num(n) for n in ("charge_full", "charge_full_design", "charge_now"))
+                to_mwh = 1e9 / vmin if vmin else None
+            mwh = (lambda v: None if v is None or not to_mwh else round(v / to_mwh))
+            volt = num("voltage_now")
+            power = num("power_now")
+            if power is None and num("current_now") is not None and volt:
+                power = num("current_now") * volt // 1000000
+            status = r("status") or ""
+            state = BATTERY_POWER_ON_LINE if ac_online else 0
+            if status == "Charging":
+                state |= BATTERY_CHARGING | BATTERY_POWER_ON_LINE
+            elif status == "Discharging":
+                state = BATTERY_DISCHARGING
+            rate = None if power is None else power // 1000
+            if rate is not None and state & BATTERY_DISCHARGING:
+                rate = -abs(rate)
+            out.append({"relative": False, "chem": r("technology") or "",
+                        "designed": mwh(design) or 0, "full": mwh(full) or 0,
+                        "cycles": num("cycle_count") or 0, "name": r("model_name") or "",
+                        "maker": r("manufacturer") or "", "state": state, "capacity": mwh(now),
+                        "voltage": volt // 1000 if volt else None, "rate": rate, "temp": None})
+        return out
+
+    def probe_temperature(self):
+        """診斷用：列出 sysfs 回報的電池欄位（Linux 的電池驅動不提供溫度）。"""
+        import glob
+        lines = []
+        for d in sorted(glob.glob(_sp("/sys/class/power_supply/BAT*"))):
+            ue = os.path.join(d, "uevent")
+            try:
+                with open(ue) as f:
+                    lines += [f"{os.path.basename(d)}：" + x for x in f.read().split() if "=" in x]
+            except OSError:
+                pass
+        return (lines or ["找不到電池"]) + ["（Linux 的 ACPI 電池驅動不提供溫度，改用 EC 電池資料頁）"]
+
+
+def build_linux_objects(thinkpad, force_ec, model=""):
+    """建立 Linux 的硬體物件。回傳 ({"hw", "psettings", "cpu_power"}, 功率上限錯誤訊息)。"""
+    if thinkpad or force_ec:
+        try:
+            hw = LinuxThinkpadHardware(thinkpad)
+        except ECError as e:
+            hw = LinuxMonitorOnly(f"風扇控制停用：{e}")
+    else:
+        hw = LinuxMonitorOnly(f"風扇控制停用：{model} 不是 ThinkPad")
+    try:
+        ps = LinuxPowerSettings()
+    except OSError:
+        ps = None
+    cp, err = None, None
+    if is_admin():
+        try:
+            cp = linux_cpu_power()
+        except OSError as e:
+            err = (f"無法存取 CPU MSR：{e}。請確認已載入 msr 模組（sudo modprobe msr）；"
+                   "Secure Boot 啟用時核心 lockdown 會禁止存取 MSR")
+    else:
+        err = "需要 root 權限"
+    return {"hw": hw, "psettings": ps, "cpu_power": cp}, err
+
+
+# ---------------- Linux：root 小幫手（pkexec） ----------------
+# 圖形介面以一般使用者執行；需要 root 的硬體操作交給 `fancontrol.py --helper`（由 pkexec 以 root 啟動）。
+# 兩邊以標準輸入／輸出傳送一行一個 JSON。小幫手只接受下列白名單方法，無法執行任意指令。
+RPC_METHODS = {
+    "hw": {"read_temps", "read_fan", "write_fan", "read_reg", "read_raw", "read_battery_ec",
+           "scan_battery_pages", "keepalive", "close"},
+    "psettings": {"boost_mode", "set_boost_mode", "max_state", "set_max_state"},
+    "cpu_power": {"limits", "set_limits", "package_watts", "throttle_reasons", "platform_info",
+                  "turbo_ratios", "set_turbo_ratios"},
+}
+RPC_ATTRS = ("name", "can_control", "battery_pages", "backend", "reason", "tdp", "pu")
+RPC_ERRORS = {"ECError": ECError, "PortIOError": PortIOError, "ValueError": ValueError,
+              "OSError": OSError}
+HELPER_WRAPPER = "/usr/local/libexec/fancontrol-helper"   # linux/install.sh 安裝（免密碼 polkit 規則）
+
+
+def _rpc_enc(o):
+    if isinstance(o, dict):
+        if any(not isinstance(k, str) for k in o):          # JSON 只允許字串鍵，整數鍵另外包裝
+            return {"__ik__": [[k, _rpc_enc(v)] for k, v in o.items()]}
+        return {k: _rpc_enc(v) for k, v in o.items()}
+    if isinstance(o, (list, tuple)):
+        return [_rpc_enc(x) for x in o]
+    return o
+
+
+def _rpc_hook(d):
+    return {k: v for k, v in d["__ik__"]} if "__ik__" in d else d
+
+
+def helper_main():
+    """root 小幫手主程式：建立硬體物件，依序處理圖形介面送來的請求；連線結束時把風扇交回 BIOS。"""
+    def send(obj):
+        sys.stdout.write(json.dumps(_rpc_enc(obj), ensure_ascii=False) + "\n")
+        sys.stdout.flush()
+    if not is_admin():
+        send({"err": "root 小幫手需要以 root 執行", "type": "OSError"})
+        return
+    info = detect_model()
+    objs, err = build_linux_objects(is_thinkpad(info), "--force-ec" in sys.argv, model_name(info))
+    objs = {k: v for k, v in objs.items() if v is not None}
+    hello = {}
+    for name, o in objs.items():
+        attrs = {a: getattr(o, a) for a in RPC_ATTRS
+                 if isinstance(getattr(o, a, ...), (str, int, float, bool, type(None)))}
+        hello[name] = {"attrs": attrs, "methods": sorted(m for m in RPC_METHODS[name] if hasattr(o, m))}
+    send({"ok": {"objects": hello, "cpu_power_err": err}})
+    for line in sys.stdin:
+        try:
+            req = json.loads(line, object_hook=_rpc_hook)
+            name, method = req["obj"], req["method"]
+            if name not in objs or method not in RPC_METHODS.get(name, ()):
+                raise ValueError(f"不允許的操作：{name}.{method}")
+            send({"ok": getattr(objs[name], method)(*req.get("args", []))})
+        except Exception as e:  # noqa: BLE001  錯誤回報給圖形介面，小幫手繼續運作
+            t = type(e).__name__
+            send({"err": str(e), "type": t if t in RPC_ERRORS else "OSError"})
+    try:                                              # 圖形介面已結束（或當掉）
+        objs["hw"].close()
+    except Exception:  # noqa: BLE001
+        pass
+
+
+class RootHelper:
+    """圖形介面端：啟動 root 小幫手並轉送呼叫（多執行緒共用，以鎖確保一問一答）。"""
+
+    def __init__(self, extra_args=()):
+        import shlex
+        if os.environ.get("FANCONTROL_HELPER_CMD"):            # 測試用
+            cmd = shlex.split(os.environ["FANCONTROL_HELPER_CMD"]) + list(extra_args)
+        elif os.path.exists(HELPER_WRAPPER):
+            cmd = ["pkexec", HELPER_WRAPPER, *extra_args]
+        else:
+            cmd = ["pkexec", sys.executable, os.path.abspath(__file__), "--helper", *extra_args]
+        self.p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                  stderr=subprocess.DEVNULL, text=True, encoding="utf-8", bufsize=1)
+        self.lock = threading.Lock()
+        hello = self._recv()
+        if "err" in hello:
+            raise OSError(hello["err"])
+        self.hello = hello["ok"]
+
+    def _recv(self):
+        line = self.p.stdout.readline()
+        if not line:
+            raise OSError("root 小幫手沒有回應（未取得授權，或已結束）")
+        return json.loads(line, object_hook=_rpc_hook)
+
+    def call(self, obj, method, *args):
+        with self.lock:
+            try:
+                self.p.stdin.write(json.dumps({"obj": obj, "method": method,
+                                               "args": _rpc_enc(list(args))}) + "\n")
+                self.p.stdin.flush()
+            except (OSError, ValueError) as e:
+                raise OSError(f"root 小幫手已結束：{e}")
+            r = self._recv()
+        if "err" in r:
+            raise RPC_ERRORS.get(r.get("type"), OSError)(r["err"])
+        return r["ok"]
+
+    def objects(self):
+        return {n: RemoteObject(self, n, d["attrs"], d["methods"])
+                for n, d in self.hello["objects"].items()}
+
+    def close(self):
+        try:
+            self.p.stdin.close()
+            self.p.wait(5)
+        except Exception:  # noqa: BLE001
+            self.p.kill()
+
+
+class RemoteObject:
+    """在圖形介面中代表小幫手裡的物件：屬性在建立時複製，白名單方法轉送給小幫手執行。"""
+
+    def __init__(self, helper, name, attrs, methods):
+        self.__dict__.update(attrs)
+        self.__dict__["_helper"], self.__dict__["_name"] = helper, name
+        self.__dict__["_methods"] = set(methods)
+
+    def __getattr__(self, item):
+        if item.startswith("_") or item not in self.__dict__["_methods"]:
+            raise AttributeError(item)
+        return lambda *args: self._helper.call(self._name, item, *args)
+
+
+# ════════════════════════════════════════════════════════════════════
 #  電池溫度診斷（全部唯讀）
 # ════════════════════════════════════════════════════════════════════
 # 掃描 WMI：root/wmi 與 root/cimv2 中和電池有關的類別，以及所有 Lenovo / ThinkPad 命名空間；
@@ -1478,7 +2025,8 @@ $devices = @(Get-PnpDevice -PresentOnly | Where-Object {
 def wmi_battery_diag():
     """執行 WMI 掃描，回傳 (文字行列表, 找到的溫度候選列表)。"""
     if not IS_WIN:
-        return ["（非 Windows，略過 WMI 掃描）"], []
+        return ["（Linux 沒有 WMI；電池溫度請用下方的「進階：掃描 EC 電池資料頁」）"
+                if IS_LINUX else "（非 Windows，略過 WMI 掃描）"], []
     import base64
     enc = base64.b64encode(_WMI_DIAG_PS.encode("utf-16-le")).decode()
     try:
@@ -1527,10 +2075,12 @@ def run_battery_diag(hw, battery, cfg):
            f"時間：{time.strftime('%Y-%m-%d %H:%M:%S')}",
            f"機型：{model_name(info)}（{info.get('maker')} / {info.get('product')} / "
            f"{info.get('version')} / {info.get('family')}）",
-           f"Windows：{sys.getwindowsversion().build if IS_WIN else sys.platform}",
+           (f"Windows：{sys.getwindowsversion().build}" if IS_WIN
+            else f"系統：{' '.join(os.uname()[0:3:2])}" if hasattr(os, "uname") else f"系統：{sys.platform}"),
            f"EC 存取：{hw.name}", ""]
 
-    out.append("【1】Windows 電池驅動（IOCTL BatteryTemperature）")
+    out.append("【1】Linux 電池資訊（/sys/class/power_supply）" if IS_LINUX
+               else "【1】Windows 電池驅動（IOCTL BatteryTemperature）")
     if battery and hasattr(battery, "probe_temperature"):
         out += ["  " + x for x in battery.probe_temperature()]
     else:
@@ -1874,6 +2424,12 @@ class Monitor(threading.Thread):
         snap["bat_ec"] = getattr(self, "_bat_ec", None) if self.cfg["battery_ec_page"] else None
         self.controller.step(snap["cpu_temp"], reg, rpm)
         snap["fan_fault"] = self.controller.fault
+        keepalive = getattr(self.hw, "keepalive", None)      # Linux：重設 thinkpad_acpi 看門狗
+        if keepalive and self.hw.can_control:
+            try:
+                keepalive()
+            except (ECError, OSError):
+                pass
         self._cpu_perf(snap)
         snap["target"] = self.controller.target
         snap["status"] = self.controller.status
@@ -2666,12 +3222,12 @@ class App:
             self.tray_vars[key] = var
         self.autostart_var = tk.BooleanVar(value=False)
         self.autostart_cb = tk.Checkbutton(
-            f, text="登入 Windows 時自動啟動", variable=self.autostart_var,
+            f, text="登入時自動啟動" if IS_LINUX else "登入 Windows 時自動啟動", variable=self.autostart_var,
             command=self.on_autostart, bg=CARD, fg=FG, selectcolor=CARD2, activebackground=CARD,
             activeforeground=FG, font=(self.font, 9), anchor="w", highlightthickness=0,
             disabledforeground=MUTED, pady=0)
         self.autostart_cb.pack(fill="x", padx=self.px(8))
-        if not IS_WIN or not is_admin():
+        if not (IS_LINUX or (IS_WIN and is_admin())):
             self.autostart_cb.config(state="disabled")
         else:   # 查詢排程工作需要一點時間，放到背景
             def check():
@@ -3162,22 +3718,28 @@ class App:
                            bg=CARD, fg=FG, selectcolor=CARD2, activebackground=CARD,
                            activeforeground=FG, font=(self.font, 9), anchor="w",
                            highlightthickness=0).pack(fill="x", padx=P(8))
-            note(f, "使用 Windows 電源計畫設定（插電與電池都會套用），不需要額外驅動。"
-                    "關閉 Turbo 後 CPU 最高只跑基本頻率，溫度、噪音與耗電會明顯降低；"
-                    "最大處理器狀態低於 100% 也會停用 Turbo。")
+            src = ("使用 Linux cpufreq（intel_pstate 的 no_turbo／max_perf_pct，或 acpi-cpufreq 的 boost）。"
+                   if IS_LINUX else "使用 Windows 電源計畫設定（插電與電池都會套用），不需要額外驅動。")
+            note(f, src + "關閉 Turbo 後 CPU 最高只跑基本頻率，溫度、噪音與耗電會明顯降低"
+                          + ("。" if IS_LINUX else "；最大處理器狀態低於 100% 也會停用 Turbo。"))
 
         # ---- 功率上限 ----
         f = section("功率上限 PL1／PL2（進階）", 1)
         cp = m.cpu_power
         if not cp:
             note(f, f"目前無法使用：{m.cpu_power_err or '未載入'}", YELLOW)
-            note(f, "這個功能需要能讀寫 CPU 暫存器（MSR）的驅動。建議安裝 PawnIO：它有數位簽章，"
-                    "LibreHardwareMonitor 等軟體也改用它，不會被 Windows Defender 封鎖。"
-                    "安裝後重新開啟本程式即可（程式已內含所需的 PawnIO 模組）。"
-                    "（舊的 WinRing0 有已知安全漏洞 CVE-2020-14979，不建議使用。）")
-            import webbrowser
-            self._button(f, "開啟 PawnIO 下載頁", lambda: webbrowser.open(PAWNIO_DOWNLOAD_URL)).pack(
-                anchor="w", padx=P(12), pady=(0, P(8)))
+            if IS_LINUX:
+                note(f, "這個功能需要 root（root 小幫手）與 msr 核心模組：sudo modprobe msr"
+                        "（linux/install.sh 會設定開機自動載入）。若啟用了 Secure Boot，"
+                        "核心 lockdown 會禁止存取 MSR。")
+            else:
+                note(f, "這個功能需要能讀寫 CPU 暫存器（MSR）的驅動。建議安裝 PawnIO：它有數位簽章，"
+                        "LibreHardwareMonitor 等軟體也改用它，不會被 Windows Defender 封鎖。"
+                        "安裝後重新開啟本程式即可（程式已內含所需的 PawnIO 模組）。"
+                        "（舊的 WinRing0 有已知安全漏洞 CVE-2020-14979，不建議使用。）")
+                import webbrowser
+                self._button(f, "開啟 PawnIO 下載頁", lambda: webbrowser.open(PAWNIO_DOWNLOAD_URL)).pack(
+                    anchor="w", padx=P(12), pady=(0, P(8)))
         else:
             info = tk.Label(f, text="", bg=CARD, fg=FG, font=(self.mono, 9), anchor="w",
                             justify="left")
@@ -3525,7 +4087,11 @@ TASK_NAME = "FanControl"
 
 
 def launch_command(*extra):
-    """回傳 (執行檔, 參數字串)，用來重新啟動自己（工作排程器、守護程序）。"""
+    """回傳 (執行檔, 參數字串)，用來重新啟動自己（工作排程器、守護程序、自動啟動）。"""
+    if IS_LINUX and os.path.exists("/usr/local/bin/fancontrol"):
+        return "/usr/local/bin/fancontrol", subprocess.list2cmdline(list(extra))
+    if IS_LINUX:
+        return sys.executable, subprocess.list2cmdline([os.path.abspath(__file__), *extra])
     if getattr(sys, "frozen", False):
         return sys.executable, subprocess.list2cmdline(list(extra))
     exe = sys.executable
@@ -3542,7 +4108,14 @@ def _run_quiet(args):
 
 
 # ---------------- 開機自動啟動（工作排程器） ----------------
+def xdg_autostart_path():
+    base = os.environ.get("XDG_CONFIG_HOME") or os.path.join(os.path.expanduser("~"), ".config")
+    return os.path.join(base, "autostart", "fancontrol.desktop")
+
+
 def autostart_enabled():
+    if IS_LINUX:
+        return os.path.exists(xdg_autostart_path())
     if not IS_WIN:
         return False
     try:
@@ -3552,7 +4125,24 @@ def autostart_enabled():
 
 
 def set_autostart(enable):
-    """建立或刪除登入時以最高權限啟動的排程工作。回傳 (成功, 訊息)。"""
+    """建立或刪除登入時以最高權限啟動的排程工作（Linux：XDG 自動啟動）。回傳 (成功, 訊息)。"""
+    if IS_LINUX:
+        path = xdg_autostart_path()
+        try:
+            if not enable:
+                if os.path.exists(path):
+                    os.remove(path)
+                return True, ""
+            exe, args = launch_command("--minimized")
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("[Desktop Entry]\nType=Application\nName=FanControl\n"
+                        "Comment=ThinkPad 風扇控制與監控\n"
+                        f"Exec={subprocess.list2cmdline([exe])} {args}\n"
+                        "X-GNOME-Autostart-enabled=true\nTerminal=false\n")
+            return True, ""
+        except OSError as e:
+            return False, str(e)
     if not IS_WIN:
         return False, "只支援 Windows"
     if not enable:
@@ -3711,7 +4301,58 @@ def watchdog_main(ppid):
     io.close()
 
 
+def setup_linux(thinkpad, force_ec, model):
+    """Linux：以 root 執行就直接存取硬體，否則透過 pkexec 啟動 root 小幫手；都不行時只監控。
+    回傳 (hw, psettings, cpu_power, cpu_power_err, helper, warn)。"""
+    import shutil
+    warn = helper = objs = err = None
+    if is_admin():
+        objs, err = build_linux_objects(thinkpad, force_ec, model)
+    elif "--no-root" not in sys.argv and (os.environ.get("FANCONTROL_HELPER_CMD")
+                                          or shutil.which("pkexec")):
+        try:
+            helper = RootHelper(["--force-ec"] if force_ec else [])
+            objs = helper.objects()
+            err = helper.hello.get("cpu_power_err")
+            if "hw" not in objs:
+                raise OSError("小幫手沒有建立硬體物件")
+        except OSError as e:
+            if helper:
+                helper.close()
+            helper = objs = None
+            warn = f"未取得 root 權限，風扇控制已停用，只提供監控。\n（{e}）"
+    if objs is None:
+        objs, err = build_linux_objects(thinkpad, force_ec, model)
+    hw = objs["hw"]
+    if not hw.can_control and not warn and getattr(hw, "reason", ""):
+        warn = hw.reason
+        if not thinkpad and not force_ec:
+            warn += ("\n\n風扇控制只支援 Lenovo ThinkPad 系列。如果確定你的機型相容，"
+                     "可以用 --force-ec 參數啟動（風險自負）。")
+    return hw, objs.get("psettings"), objs.get("cpu_power"), err, helper, warn
+
+
+_instance_lock = None
+
+
+def acquire_linux_instance():
+    """Linux 單一執行個體：檔案鎖。"""
+    import fcntl
+    import tempfile
+    global _instance_lock
+    d = os.environ.get("XDG_RUNTIME_DIR") or tempfile.gettempdir()
+    _instance_lock = open(os.path.join(d, "fancontrol.lock"), "w")
+    try:
+        fcntl.flock(_instance_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return True
+    except OSError:
+        return False
+
+
 def main():
+    if "--helper" in sys.argv:
+        helper_main()
+        return
     if "--watchdog" in sys.argv:
         try:
             watchdog_main(int(sys.argv[sys.argv.index("--watchdog") + 1]))
@@ -3719,7 +4360,7 @@ def main():
             pass
         return
 
-    demo = "--demo" in sys.argv or not IS_WIN
+    demo = "--demo" in sys.argv or not (IS_WIN or IS_LINUX)
     warn = None
 
     if IS_WIN:
@@ -3735,6 +4376,12 @@ def main():
 
     if IS_WIN and not demo and not acquire_single_instance():
         return      # 已在執行：已通知原本的視窗顯示出來
+    if IS_LINUX and not demo and not acquire_linux_instance():
+        r = tk.Tk()
+        r.withdraw()
+        messagebox.showinfo(APP_NAME, f"{APP_NAME} 已經在執行中。")
+        r.destroy()
+        return
 
     cfg = load_config()
     if demo:
@@ -3746,10 +4393,24 @@ def main():
         thinkpad = is_thinkpad(info)
     force_ec = cfg["force_ec"] or "--force-ec" in sys.argv
 
+    psettings = freq = cpu_power = None
+    cpu_power_err = None
+    helper = None
     if demo:
         hw = DemoHardware()
         cpu = DemoCpu(hw)
         battery = DemoBattery()
+    elif IS_LINUX:
+        hw, psettings, cpu_power, cpu_power_err, helper, lwarn = setup_linux(thinkpad, force_ec, model)
+        warn = warn or lwarn
+        cpu = LinuxCpuUsage()
+        battery = LinuxBatteryReader()
+        try:
+            freq = LinuxCpuFreq()
+        except OSError:
+            freq = None
+        if helper:
+            atexit.register(helper.close)
     else:
         try:
             if not thinkpad and not force_ec:
@@ -3779,14 +4440,12 @@ def main():
         except OSError:
             battery = None
 
-    # CPU 效能：Windows 電源設定、實際頻率（不需驅動）；功率上限（需要 WinRing0）
-    psettings = freq = cpu_power = None
-    cpu_power_err = None
+    # CPU 效能：Windows 電源設定、實際頻率（不需驅動）；功率上限（PawnIO／WinRing0）
     if demo:
         psettings = DemoPowerSettings()
         freq = DemoCpuFreq(hw, psettings)
         cpu_power = demo_cpu_power()
-    else:
+    elif IS_WIN:
         try:
             psettings = PowerSettings()
         except OSError:
@@ -3860,6 +4519,8 @@ def main():
             atexit.register(t.stop)
         if not demo:
             listen_show_requests(tray_events)
+    if IS_LINUX and not demo and autostart_enabled():
+        set_autostart(True)              # 程式搬移位置後，更新自動啟動的路徑
 
     if IS_WIN and not demo and hw.can_control:
         monitor.heartbeat = heartbeat_path()

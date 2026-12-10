@@ -1,0 +1,4 @@
+# Linux 腳本與 Python 一律使用 LF，避免在 Windows 打包時被轉成 CRLF
+*.sh  text eol=lf
+*.py  text eol=lf
+*.bat text eol=crlf
