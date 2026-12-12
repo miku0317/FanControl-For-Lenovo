@@ -12,3 +12,4 @@ t430fan_config.json
 *.sys
 *.bin
 battery_diag.txt
+.pytest_cache/

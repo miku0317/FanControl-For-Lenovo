@@ -14,16 +14,22 @@ if [ "$(id -u)" -ne 0 ]; then
 fi
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
-SRC="$HERE/fancontrol.py"
-[ -f "$SRC" ] || SRC="$HERE/../fancontrol.py"
-if [ ! -f "$SRC" ]; then
-    echo "找不到 fancontrol.py（請在解壓縮後的資料夾中執行）"
-    exit 1
-fi
 
 PY="$(command -v python3 || true)"
 if [ -z "$PY" ]; then
     echo "需要 Python 3，請先安裝 python3。"
+    exit 1
+fi
+
+# 發佈檔（FanControl-Linux.tar.gz）內附合併好的單一 fancontrol.py；
+# 從原始碼（git）安裝時，先用 tools/build_single.py 合併 src/fancontrol/
+SRC="$HERE/fancontrol.py"
+if [ -f "$HERE/../tools/build_single.py" ] && [ -d "$HERE/../src/fancontrol" ]; then
+    SRC="$(mktemp -d)/fancontrol.py"
+    "$PY" "$HERE/../tools/build_single.py" "$SRC" >/dev/null
+fi
+if [ ! -f "$SRC" ]; then
+    echo "找不到 fancontrol.py（請在解壓縮後的資料夾中執行）"
     exit 1
 fi
 if ! "$PY" -c "import tkinter" 2>/dev/null; then

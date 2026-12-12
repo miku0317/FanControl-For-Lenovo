@@ -96,7 +96,7 @@ CPU 效能（標題列「CPU 效能」按鈕）：
 **從原始碼執行**：
 
 1. 安裝 [Python 3.8 以上版本](https://www.python.org/downloads/windows/)（64 位元），安裝時勾選 *Add python.exe to PATH*。Tkinter 已內建，**不需要安裝其他套件**。
-2. 下載 [**InpOut32/64**](https://www.highrez.co.uk/downloads/inpout32/)（Highrez 的 *InpOutBinaries*），把壓縮檔裡 `x64` 資料夾中的 **`inpoutx64.dll`** 複製到 `fancontrol.py` 同一個資料夾。
+2. 下載 [**InpOut32/64**](https://www.highrez.co.uk/downloads/inpout32/)（Highrez 的 *InpOutBinaries*），把壓縮檔裡 `x64` 資料夾中的 **`inpoutx64.dll`** 複製到 `fancontrol.py` 同一個資料夾（原始碼結構見下方「開發」）。
    - 或安裝 PawnIO，並把 [PawnIO.Modules 0.2.12](https://github.com/namazso/PawnIO.Modules/releases/tag/0.2.12) 中的 `LpcThinkpadEC.bin`、`LpcACPIEC.bin`、`IntelMSR.bin` 放到同一個資料夾。
 3. 雙擊 `run.bat`（或 `python fancontrol.py`），同意 UAC 的系統管理員權限要求。
 
@@ -208,15 +208,54 @@ Linux 版和 Windows 版是同一支程式、同樣的介面與功能，但改�
 - 測試介面：在非 Windows 系統，或加上 `--demo` 參數執行時，會以模擬資料執行。
 
 
-## 檔案
+## 開發
+
+程式只使用 Python 標準函式庫。原始碼拆成 `src/fancontrol/` 底下的模組；**發佈時**由 `tools/build_single.py` 合併成單一個 `fancontrol.py`，Windows exe、Linux 安裝檔與自動更新都使用這個合併檔（v1.14.0 起的自動更新只會取代這一個檔案，所以發佈版必須維持單一檔案）。
 
 ```
-fancontrol.py     主程式（單一檔案，只用標準函式庫）
-run.bat           啟動
-build_exe.bat     打包成 exe
-release.py        發佈新版本（版本號、CHANGELOG、git 標籤、推送）
-CHANGELOG.md      更新紀錄
+fancontrol.py          開發用啟動程式（python fancontrol.py、run.bat）
+src/fancontrol/
+  version.py           程式名稱與版本號（release.py 會更新）
+  platform.py          平台判斷、程式路徑、系統檔案讀寫、系統管理員權限
+  config.py            設定檔、智慧曲線預設組合
+  model.py             機型偵測
+  ec.py                EC 協定、PawnIO、InpOut／WinRing0、風扇暫存器
+  hardware.py          Windows EC 硬體後端、展示模式
+  winsys.py            Windows：CPU 使用率、電池、電源計畫、CPU 頻率
+  cpupower.py          CPU 功率上限、Turbo 倍頻
+  linux.py             Linux：thinkpad_acpi、ec_sys、sysfs、msr、cpufreq
+  rpc.py               Linux root 小幫手（pkexec、白名單 JSON 呼叫）
+  control.py           風扇控制邏輯、監控執行緒
+  diag.py              電池溫度診斷
+  update.py            檢查更新、自動更新
+  tray.py              Windows 系統匣
+  widgets.py           介面共用元件
+  gui.py               主視窗
+  gui_cpu.py           CPU 效能視窗
+  gui_diag.py          電池診斷視窗
+  gui_update.py        更新視窗
+  system.py            開機自動啟動、單一執行個體、Windows 守護程序
+  app.py               主程式
+tools/build_single.py  合併成單一 fancontrol.py
+tests/                 自動測試（pytest）
+linux/                 Linux 安裝／解除安裝腳本
+run.bat、build_exe.bat Windows 啟動與本機打包
+release.py             發佈新版本（版本號、CHANGELOG、git 標籤、推送）
 ```
+
+**執行測試**（需要 `pip install pytest`；Linux 上有圖形顯示時也會跑介面測試）：
+
+```bash
+python -m pytest -q
+```
+
+**產生發佈用的單一檔案**：
+
+```bash
+python tools/build_single.py build/fancontrol.py
+```
+
+測試涵蓋風扇控制邏輯（曲線、遲滯、平滑、過熱保護、故障偵測）、EC 協定與 PawnIO 後端選擇、Linux 後端（以模擬的 `/proc`、`/sys` 執行）、root 小幫手（實際啟動子程序）、自動更新（檢查碼、替換檔案、拒絕降級）、CPU 功率與倍頻、系統匣圖示繪製、電池診斷，以及合併後的單一檔案。GitHub 會在每次推送時於 Linux 與 Windows 上執行測試，發佈前也必須通過測試才會打包。
 
 ## 第三方元件
 

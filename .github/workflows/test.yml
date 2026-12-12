@@ -1,0 +1,35 @@
+# 每次推送與 Pull Request 都在 Linux 與 Windows 上執行自動測試
+name: Tests
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python: ["3.9", "3.12"]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python }}
+      - name: 安裝測試工具
+        run: python -m pip install --upgrade pip pytest pyflakes
+      - name: 靜態檢查（pyflakes）
+        run: python -m pyflakes src tests tools fancontrol.py release.py
+      - name: 自動測試（Linux：用虛擬顯示執行介面測試）
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get install -y xvfb > /dev/null
+          xvfb-run -a python -m pytest -q
+      - name: 自動測試（Windows）
+        if: runner.os == 'Windows'
+        run: python -m pytest -q
