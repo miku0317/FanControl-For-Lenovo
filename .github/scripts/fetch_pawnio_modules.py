@@ -12,6 +12,7 @@ import io
 import json
 import os
 import sys
+import time
 import urllib.request
 import zipfile
 
@@ -35,8 +36,16 @@ def get(url, accept=None):
         headers["Authorization"] = f"Bearer {token}"
     if accept:
         headers["Accept"] = accept
-    with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=120) as r:
-        return r.read()
+    last = None
+    for i in range(3):                       # 網路暫時失敗時重試
+        try:
+            with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=120) as r:
+                return r.read()
+        except Exception as e:  # noqa: BLE001
+            last = e
+            print(f"::warning title=Download failed::{url}（第 {i + 1} 次）：{e}")
+            time.sleep(5 * (i + 1))
+    raise last
 
 
 release = json.loads(get(f"https://api.github.com/repos/{REPO}/releases/tags/{TAG}"))
