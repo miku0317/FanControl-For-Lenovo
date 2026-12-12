@@ -43,7 +43,7 @@ from tkinter import font as tkfont
 from tkinter import messagebox
 
 APP_NAME = "FanControl"
-VERSION = "1.13.0"   # 發佈新版請用 release.py 更新
+VERSION = "1.13.1"   # 發佈新版請用 release.py 更新
 IS_WIN = sys.platform == "win32"
 IS_LINUX = sys.platform.startswith("linux")
 SYSROOT = os.environ.get("FANCONTROL_SYSROOT", "")   # 測試用：模擬的 /proc、/sys 所在目錄
@@ -1575,13 +1575,30 @@ class LinuxECRam:
         self.writable = ec_sys_writable()
         self.read(FAN_REG)                     # 連線測試
 
+    # 注意：每次只向核心讀寫「剛好 1 個位元組」（os.pread／os.pwrite，不經過 Python 緩衝）。
+    # ThinkPad EC 的 16 位元電池數值在讀取低位元組時才鎖存高位元組；若用緩衝讀取，核心會從該位址
+    # 一路讀到 EC 結尾，等再讀高位元組時鎖存值已經不見，結果高位元組都變成 0（例如溫度讀成 38）。
+    _fd = None
+
+    def _fdesc(self):
+        if self._fd is None:
+            self._fd = os.open(_sp(EC_SYS_IO), os.O_RDWR if self.writable else os.O_RDONLY)
+        return self._fd
+
+    def _reset(self):
+        if self._fd is not None:
+            try:
+                os.close(self._fd)
+            except OSError:
+                pass
+            self._fd = None
+
     def read(self, addr):
         with self.lock:
             try:
-                with open(_sp(EC_SYS_IO), "rb") as f:
-                    f.seek(addr)
-                    b = f.read(1)
+                b = os.pread(self._fdesc(), 1, addr)
             except OSError as e:
+                self._reset()
                 raise ECError(f"ec_sys 讀取失敗：{e}")
         if len(b) != 1:
             raise ECError(f"ec_sys 讀取 0x{addr:02X} 失敗")
@@ -1592,14 +1609,14 @@ class LinuxECRam:
             raise ECError("ec_sys 未開啟寫入（需要 modprobe ec_sys write_support=1）")
         with self.lock:
             try:
-                with open(_sp(EC_SYS_IO), "r+b") as f:
-                    f.seek(addr)
-                    f.write(bytes([value & 0xFF]))
+                os.pwrite(self._fdesc(), bytes([value & 0xFF]), addr)
             except OSError as e:
+                self._reset()
                 raise ECError(f"ec_sys 寫入失敗：{e}")
 
     def close(self):
-        pass
+        with self.lock:
+            self._reset()
 
 
 def linux_ec_problem(detail):
@@ -1976,7 +1993,7 @@ def helper_main():
         attrs = {a: getattr(o, a) for a in RPC_ATTRS
                  if isinstance(getattr(o, a, ...), (str, int, float, bool, type(None)))}
         hello[name] = {"attrs": attrs, "methods": sorted(m for m in RPC_METHODS[name] if hasattr(o, m))}
-    send({"ok": {"objects": hello, "cpu_power_err": err}})
+    send({"ok": {"objects": hello, "cpu_power_err": err, "version": VERSION}})
     for line in sys.stdin:
         try:
             req = json.loads(line, object_hook=_rpc_hook)
@@ -2200,7 +2217,7 @@ def run_battery_diag(hw, battery, cfg):
 def analyze_battery_pages(orig, pages, ref):
     """把電池資料頁掃描結果整理成文字；標出像溫度的值，以及和 Windows 已知數值相符的欄位。"""
     lines = [f"掃描前頁碼 0x81 = {'??' if orig is None else f'0x{orig:02X}'}（掃描後已還原）",
-             "參考值（Windows）：" + ", ".join(f"{k}={v}" for k, v in ref.items() if v), ""]
+             f"參考值（{'系統' if IS_LINUX else 'Windows'}）：" + ", ".join(f"{k}={v}" for k, v in ref.items() if v), ""]
     candidates = []
     for p in sorted(pages):
         data = pages[p]
@@ -4527,6 +4544,11 @@ def setup_linux(thinkpad, force_ec, model):
             err = helper.hello.get("cpu_power_err")
             if "hw" not in objs:
                 raise OSError("小幫手沒有建立硬體物件")
+            hv = helper.hello.get("version")
+            if hv != VERSION:      # 例如只更新了圖形介面、沒重新執行 install.sh
+                warn = (f"root 小幫手的版本（{('v' + hv) if hv else 'v1.13.0 以前'}）"
+                        f"和程式（v{VERSION}）不同，部分功能可能不正常。\n\n"
+                        "請在新版的資料夾中重新執行：sudo ./install.sh，然後重新開啟 FanControl。")
         except OSError as e:
             if helper:
                 helper.close()
