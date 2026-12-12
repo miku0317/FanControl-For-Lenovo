@@ -48,7 +48,7 @@ def _rpc_hook(d):
 def helper_main():
     """root 小幫手主程式：建立硬體物件，依序處理圖形介面送來的請求；連線結束時把風扇交回 BIOS。"""
     def send(obj):
-        sys.stdout.write(json.dumps(_rpc_enc(obj), ensure_ascii=False) + "\n")
+        sys.stdout.write(json.dumps(_rpc_enc(obj)) + "\n")   # 純 ASCII：不受語系編碼影響
         sys.stdout.flush()
     if not is_admin():
         send({"err": "root 小幫手需要以 root 執行", "type": "OSError"})

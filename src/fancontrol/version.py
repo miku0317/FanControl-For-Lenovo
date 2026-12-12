@@ -3,4 +3,4 @@
 
 
 APP_NAME = "FanControl"
-VERSION = "1.15.0"   # 發佈新版請用 release.py 更新
+VERSION = "1.15.1"   # 發佈新版請用 release.py 更新

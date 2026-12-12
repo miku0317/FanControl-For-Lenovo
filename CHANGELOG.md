@@ -1,5 +1,11 @@
 # 更新紀錄
 
+## v1.15.1 — 2026-12-12
+
+- Linux root 小幫手改為輸出純 ASCII 的 JSON，不受系統語系編碼影響
+- 開發工具（build_single.py、release.py）在 Windows 的非 UTF-8 環境下也能正常輸出
+- CI 測試改用 Python 3.10／3.12（GitHub 的 Ubuntu 26.04 已不提供 3.9）
+
 ## v1.15.0 — 2026-12-12
 
 - 重構：原始碼拆成 src/fancontrol/ 底下 21 個模組；發佈時由 tools/build_single.py 合併成單一 fancontrol.py（與 v1.14.0 的自動更新相容）

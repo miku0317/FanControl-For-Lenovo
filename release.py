@@ -32,6 +32,9 @@ def git(*args, check=True):
 
 
 def main():
+    for stream in (sys.stdout, sys.stderr):        # Windows 的管道預設不是 UTF-8，避免中文訊息出錯
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
     args = [a for a in sys.argv[1:] if a != "--no-push"]
     push = "--no-push" not in sys.argv
     if len(args) < 2:
