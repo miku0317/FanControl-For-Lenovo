@@ -67,6 +67,10 @@ CPU 效能（標題列「CPU 效能」按鈕）：
 - **Turbo 倍頻（超頻）**：顯示並調整 1／2／3／4 核心的 Turbo 倍頻上限（需要 PawnIO，且 BIOS 允許調整，例如刷過 1vyrain 並開啟超頻）。每個值最多比原廠高 4，核心越多倍頻需相同或越低；套用後會讀回 CPU 實際接受的值。重新開機會恢復原廠值，可勾選「程式啟動時自動套用」；若自動套用後 3 分鐘內當機，下次啟動會自動略過，避免開機當機循環。i7-3720QM 原廠為 36／35／34／34，網友回報 +2 左右可穩定。
 - **降壓**：ThinkPad T430 等第三代 Intel CPU（Ivy Bridge）沒有軟體電壓偏移介面（從第四代才有），因此無法降壓；真正的超頻也只有 XM 極致版 CPU 才能調倍頻。
 
+檢查更新：
+- 標題列的「檢查更新」按鈕（Windows 也可從系統匣右鍵選單）會向 GitHub 查詢最新版本；有新版時顯示更新內容，可直接下載（Windows：FanControl.exe；Linux：FanControl-Linux.tar.gz）、查看發佈頁或略過這個版本。
+- 預設啟動時自動檢查（每天最多一次），可在更新視窗中關閉。只會連到 GitHub 的公開 API，不會送出任何個人資料。
+
 安全機制：
 - **過熱保護**：在智慧或手動模式下，CPU 溫度達到設定值（預設 85 °C）會強制全速，降到該值減 5 °C 以下才解除。
 - 連續 3 次讀不到 CPU 溫度，會自動交回 BIOS 控制。
@@ -132,6 +136,7 @@ Linux 版和 Windows 版是同一支程式、同樣的介面與功能，但改�
 
 **注意**
 
+- **電池溫度讀不到**：點「電池溫度」卡片看診斷報告的「ec_sys 狀態」。若 `ec_sys` 已載入但沒開寫入（例如安裝前就已載入），FanControl 會自動以寫入模式重新載入；也可以手動執行 `sudo modprobe -r ec_sys && sudo modprobe ec_sys write_support=1`。
 - 啟用 Secure Boot 時，核心 lockdown 會禁止存取 MSR 與 `ec_sys` 寫入：功率上限、Turbo 倍頻、電池溫度無法使用，風扇控制不受影響。
 - Linux 版沒有系統匣圖示；「最小化」會縮到工作列。登入時自動啟動使用 `~/.config/autostart`。
 - 設定檔存在 `~/.config/fancontrol/fancontrol_config.json`。

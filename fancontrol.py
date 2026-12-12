@@ -43,7 +43,7 @@ from tkinter import font as tkfont
 from tkinter import messagebox
 
 APP_NAME = "FanControl"
-VERSION = "1.12.0"   # 發佈新版請用 release.py 更新
+VERSION = "1.13.0"   # 發佈新版請用 release.py 更新
 IS_WIN = sys.platform == "win32"
 IS_LINUX = sys.platform.startswith("linux")
 SYSROOT = os.environ.get("FANCONTROL_SYSROOT", "")   # 測試用：模擬的 /proc、/sys 所在目錄
@@ -152,6 +152,9 @@ DEFAULT_CONFIG = {
     "force_ec": False,           # 非 ThinkPad 也強制啟用 EC（風險自負）
     "battery_ec_page": True,     # 從 ThinkPad EC 電池資料頁讀取電池溫度與循環次數
     "smoothing": 5,              # 智慧曲線使用最近 N 秒的平均溫度（0 = 不平滑）
+    "check_updates": True,       # 啟動時自動檢查更新（每天最多一次）
+    "last_update_check": 0,
+    "skip_version": None,        # 使用者選擇略過的版本（例如 "v1.13.0"）
     "fan_fault_check": True,     # 指定等級 ≥1 但轉速持續為 0 時，判定風扇可能故障
     "fan_fault_seconds": 15,
     "turbo_link_presets": False, # 切換安靜／平衡／效能時同時調整 Turbo（安靜 = 關閉）
@@ -234,6 +237,36 @@ def save_config(cfg):
         return True
     except OSError:
         return False
+
+
+# ---------------- 檢查更新（GitHub Releases） ----------------
+GITHUB_REPO = "miku0317/FanControl-For-Lenovo"
+UPDATE_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
+RELEASES_URL = f"https://github.com/{GITHUB_REPO}/releases/latest"
+
+
+def parse_version(text):
+    import re
+    nums = re.findall(r"\d+", str(text or ""))
+    return tuple(int(x) for x in nums[:3]) + (0,) * (3 - len(nums[:3]))
+
+
+def fetch_latest_release(timeout=10):
+    """查詢 GitHub 上的最新正式版本。只送出一般的 HTTPS 請求，不含任何個人資料。"""
+    import urllib.request
+    req = urllib.request.Request(UPDATE_API, headers={
+        "User-Agent": f"FanControl/{VERSION}", "Accept": "application/vnd.github+json"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        data = json.loads(r.read().decode("utf-8"))
+    body = (data.get("body") or "").replace("\r\n", "\n").replace("\r", "\n")
+    return {"tag": data.get("tag_name", ""), "version": parse_version(data.get("tag_name")),
+            "url": data.get("html_url") or RELEASES_URL,
+            "notes": body.split("## 下載與安裝")[0].replace("## 更新內容", "").strip(),
+            "assets": {a["name"]: a["browser_download_url"] for a in data.get("assets", [])}}
+
+
+def is_newer(release):
+    return release["version"] > parse_version(VERSION)
 
 
 def validate_curve(points):
@@ -1483,6 +1516,30 @@ def modprobe(name, *params):
         return False
 
 
+def modprobe_remove(name):
+    if SYSROOT or not IS_LINUX:
+        return False
+    try:
+        return subprocess.run(["modprobe", "-r", name], capture_output=True,
+                              timeout=20).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def linux_lockdown():
+    """核心 lockdown 模式（Secure Boot 時通常是 integrity）；未啟用回傳 "none"，無法判斷回傳 None。"""
+    import re
+    m = re.search(r"\[(\w+)\]", _read("/sys/kernel/security/lockdown", "") or "")
+    return m.group(1) if m else None
+
+
+EC_SYS_PARAM = "/sys/module/ec_sys/parameters/write_support"
+
+
+def ec_sys_writable():
+    return (_read(EC_SYS_PARAM, "N") or "N")[:1] in "Yy1"
+
+
 def linux_cpu_temp():
     """非 ThinkPad 時的 CPU 溫度：coretemp／k10temp 的 temp1，否則第一個 thermal_zone。"""
     import glob
@@ -1503,13 +1560,19 @@ class LinuxECRam:
     """透過核心 ec_sys 模組讀寫 EC RAM。存取經過核心 EC 驅動，會與 ACPI 同步，不會互搶。"""
 
     def __init__(self):
+        locked = linux_lockdown() not in (None, "none")
         if not os.path.exists(_sp(EC_SYS_IO)):
             modprobe("ec_sys", "write_support=1")
+        elif not ec_sys_writable() and not locked:
+            # 已載入但沒開寫入（例如安裝前就已載入）：以寫入模式重新載入。
+            # ec_sys 只是除錯介面，重新載入沒有副作用；lockdown 時開了寫入反而連讀取都會被禁止，所以不重載
+            if modprobe_remove("ec_sys"):
+                modprobe("ec_sys", "write_support=1")
         if not os.path.exists(_sp(EC_SYS_IO)):
             raise OSError("找不到 ec_sys（/sys/kernel/debug/ec/ec0/io）")
         self.lock = threading.RLock()
         self.io = self
-        self.writable = (_read("/sys/module/ec_sys/parameters/write_support", "N") or "N")[:1] in "Yy1"
+        self.writable = ec_sys_writable()
         self.read(FAN_REG)                     # 連線測試
 
     def read(self, addr):
@@ -1539,6 +1602,17 @@ class LinuxECRam:
         pass
 
 
+def linux_ec_problem(detail):
+    """把 ec_sys 無法使用的原因轉成簡短說明。"""
+    if linux_lockdown() not in (None, "none"):
+        return "Secure Boot（lockdown）禁止"
+    if not os.path.exists(_sp("/sys/module/ec_sys")) and "找不到" in detail:
+        return "核心沒有 ec_sys 模組"
+    if detail == "readonly":
+        return "ec_sys 未開啟寫入"
+    return "ec_sys 無法使用"
+
+
 class LinuxThinkpadHardware(ECHardware):
     """Linux：風扇與溫度走 thinkpad_acpi（/proc/acpi/ibm/fan、thermal），並啟用它的看門狗；
     電池資料頁與 EC 原始值走 ec_sys。"""
@@ -1562,11 +1636,17 @@ class LinuxThinkpadHardware(ECHardware):
         else:
             self.reason = ""
         self.ec = None
+        self.ec_status = ""          # 電池溫度無法讀取時的簡短原因（顯示在卡片上）
         if root:
             try:
                 self.ec = LinuxECRam()
-            except (OSError, ECError):
+            except (OSError, ECError) as e:
                 self.ec = None
+                self.ec_status = linux_ec_problem(str(e))
+            if self.ec and not self.ec.writable:
+                self.ec_status = linux_ec_problem("readonly")
+        else:
+            self.ec_status = "需要 root 權限"
         self.io = self.ec
         label = "thinkpad_acpi" + ("＋ec_sys" if self.ec else "")
         self.name = f"EC 已連線（{label}）" if self.can_control else "僅監控模式（風扇控制停用）"
@@ -1860,7 +1940,7 @@ RPC_METHODS = {
     "cpu_power": {"limits", "set_limits", "package_watts", "throttle_reasons", "platform_info",
                   "turbo_ratios", "set_turbo_ratios"},
 }
-RPC_ATTRS = ("name", "can_control", "battery_pages", "backend", "reason", "tdp", "pu")
+RPC_ATTRS = ("name", "can_control", "battery_pages", "backend", "reason", "tdp", "pu", "ec_status")
 RPC_ERRORS = {"ECError": ECError, "PortIOError": PortIOError, "ValueError": ValueError,
               "OSError": OSError}
 HELPER_WRAPPER = "/usr/local/libexec/fancontrol-helper"   # linux/install.sh 安裝（免密碼 polkit 規則）
@@ -2100,6 +2180,8 @@ def run_battery_diag(hw, battery, cfg):
         out.append("  （EC 未連線，略過）")
     out.append("")
 
+    if IS_LINUX:
+        out += linux_ec_report(hw)
     out.append("【3】WMI 掃描（★ = 有溫度相關屬性）")
     lines, hits = wmi_battery_diag()
     out += ["  " + x for x in lines]
@@ -2147,6 +2229,29 @@ def analyze_battery_pages(orig, pages, ref):
     lines.append("可能的電池溫度（請和 Lenovo 軟體顯示的溫度比對）：")
     lines += ["  " + c for c in candidates] or ["  （沒有找到）"]
     return lines
+
+
+def linux_ec_report(hw):
+    """Linux 診斷：ec_sys 與核心 lockdown 狀態，以及對應的解決方法。"""
+    ld = linux_lockdown()
+    loaded = os.path.exists(_sp("/sys/module/ec_sys"))
+    status = getattr(hw, "ec_status", "")
+    out = ["【2b】ec_sys 狀態（Linux 讀取電池溫度需要 ec_sys 寫入支援）",
+           f"  ec_sys 模組：{'已載入' if loaded else '未載入'}"
+           + (f"，write_support = {'Y（可寫入）' if ec_sys_writable() else 'N（唯讀）'}" if loaded else ""),
+           f"  核心 lockdown：{ld or '無法判斷'}",
+           f"  FanControl：{status or '可以讀寫 EC 電池資料頁'}"]
+    if ld not in (None, "none"):
+        out += ["  ⚠ 核心 lockdown 已啟用（通常是因為 Secure Boot），會禁止 ec_sys 寫入，",
+                "    因此無法讀取電池溫度。要使用這個功能，請在 BIOS 關閉 Secure Boot。"]
+    elif loaded and not ec_sys_writable():
+        out += ["  ⚠ ec_sys 沒有開啟寫入。執行下列指令後重新開啟 FanControl：",
+                "    sudo modprobe -r ec_sys && sudo modprobe ec_sys write_support=1",
+                "    （linux/install.sh 已設定開機時自動開啟寫入，重新開機後也會生效）"]
+    elif not loaded:
+        out += ["  ⚠ ec_sys 未載入：sudo modprobe ec_sys write_support=1"]
+    out.append("")
+    return out
 
 
 def save_diag_report(text):
@@ -2811,6 +2916,7 @@ class TrayIcon(threading.Thread):
             flags = (0x8 if checked else 0) | (0x1 if not can else 0)  # 勾選 / 停用
             u.AppendMenuW(m, flags, cid, label)
         u.AppendMenuW(m, 0x800, 0, None)
+        u.AppendMenuW(m, 0, 8, "檢查更新")
         u.AppendMenuW(m, 0, 9, "結束（風扇交回 BIOS）")
         pt = POINT()
         u.GetCursorPos(ctypes.byref(pt))
@@ -2820,6 +2926,8 @@ class TrayIcon(threading.Thread):
         u.DestroyMenu(m)
         if cmd == 1:
             self.events.put(("show",))
+        elif cmd == 8:
+            self.events.put(("update",))
         elif cmd == 9:
             self.events.put(("exit",))
         else:
@@ -3041,6 +3149,8 @@ class App:
             self.root.after(150, self.poll_tray)
         if start_minimized:
             self.root.after(100, lambda: self.minimize(quiet=True))
+        if self.cfg["check_updates"] and time.time() - float(self.cfg["last_update_check"] or 0) > 20 * 3600:
+            self.root.after(8000, lambda: self.check_updates(manual=False))
         if warn:
             self.root.after(500, lambda: messagebox.showwarning(APP_NAME, warn))
 
@@ -3061,6 +3171,8 @@ class App:
         self._button(hdr, "最小化到系統匣" if self.tray else "最小化",
                      self.minimize).pack(side="right")
         self._button(hdr, "CPU 效能", self.open_cpu_window).pack(side="right", padx=(0, self.px(6)))
+        self._button(hdr, "檢查更新", lambda: self.check_updates(manual=True)).pack(
+            side="right", padx=(0, self.px(6)))
         self.badge = tk.Label(hdr, text=("● " if ok else "○ ") + self.hw.name, bg=BG,
                               fg=GREEN if ok else YELLOW, font=(self.font, 9))
         self.badge.pack(side="right", padx=(0, self.px(12)))
@@ -3384,6 +3496,10 @@ class App:
         self.root.focus_force()
         if self.monitor.get():
             self.refresh_view(self.monitor.get())
+        pending = getattr(self, "_pending_update", None)
+        if pending:
+            self._pending_update = None
+            self.root.after(300, lambda: self.show_update_dialog(pending))
 
     def on_unmap(self, event):
         # 使用者按了視窗的「最小化」→ 改成縮到系統匣
@@ -3407,6 +3523,9 @@ class App:
                     self.update_preset_ui()
                 elif ev[0] == "preset":
                     self.apply_preset(ev[1])
+                elif ev[0] == "update":
+                    self.show_window()
+                    self.check_updates(manual=True)
                 elif ev[0] == "exit":
                     self.quit_app()
                     return
@@ -3585,7 +3704,9 @@ class App:
         if bt is None:
             bt, src = s.get("bat_ec_temp"), f"EC 0x{self.cfg['battery_temp_ec_reg']:02X}"
         if bt is None:
-            c["btemp"].set("--", "此電池/驅動未提供溫度\n▶ 點此執行電池溫度診斷", MUTED)
+            why = getattr(self.hw, "ec_status", "") if self.cfg["battery_ec_page"] else ""
+            c["btemp"].set("--", (f"無法讀取：{why}" if why else "此電池/驅動未提供溫度")
+                           + "\n▶ 點此執行電池溫度診斷", MUTED)
         else:
             c["btemp"].set(f"{bt:.1f}°C", f"來源：{src}\n點此執行電池溫度診斷",
                            temp_color(bt + 15), bt / 60)
@@ -3931,6 +4052,96 @@ class App:
         note(f, f"每個數值最多比原廠高 {TURBO_MAX_BINS}，核心越多倍頻需相同或越低。"
                 "建議每次只加 1 並燒機確認穩定。若自動套用後 3 分鐘內當機，下次啟動會自動略過並提醒你。")
         refresh()
+
+    # ---------------- 檢查更新 ----------------
+    def check_updates(self, manual=False):
+        if getattr(self, "_checking_update", False):
+            return
+        self._checking_update = True
+        if manual:
+            self.flash("正在檢查更新…")
+        result = {}
+
+        def worker():
+            try:
+                result["release"] = fetch_latest_release()
+            except Exception as e:  # noqa: BLE001  網路錯誤、GitHub 無回應等
+                result["error"] = str(e)
+
+        def done():
+            if "release" not in result and "error" not in result:
+                self.root.after(300, done)
+                return
+            self._checking_update = False
+            if "error" in result:
+                if manual:
+                    messagebox.showerror(APP_NAME, f"無法檢查更新：{result['error']}\n\n"
+                                                   f"可以直接到發佈頁查看：{RELEASES_URL}")
+                return
+            rel = result["release"]
+            self.cfg["last_update_check"] = time.time()
+            save_config(self.cfg)
+            if not is_newer(rel):
+                if manual:
+                    messagebox.showinfo(APP_NAME, f"目前已是最新版本（v{VERSION}）。")
+                return
+            if not manual and rel["tag"] == self.cfg["skip_version"]:
+                return
+            self.flash(f"有新版本 {rel['tag']} 可以下載")
+            if self._hidden and self.tray:          # 縮在系統匣：先跳通知，還原視窗時再顯示
+                self._pending_update = rel
+                self.tray.balloon(APP_NAME, f"有新版本 {rel['tag']}，點一下圖示查看。")
+                return
+            self.show_update_dialog(rel)
+
+        threading.Thread(target=worker, daemon=True).start()
+        self.root.after(300, done)
+
+    def show_update_dialog(self, rel):
+        import webbrowser
+        P = self.px
+        win = tk.Toplevel(self.root, bg=BG)
+        win.title(f"{APP_NAME} — 有新版本")
+        win.geometry(f"{P(560)}x{P(440)}")
+        win.transient(self.root)
+        tk.Label(win, text=f"有新版本 {rel['tag']}", bg=BG, fg=FG, font=(self.font, 13, "bold"),
+                 anchor="w").pack(fill="x", padx=P(14), pady=(P(12), 0))
+        tk.Label(win, text=f"目前版本 v{VERSION}", bg=BG, fg=MUTED, font=(self.font, 9),
+                 anchor="w").pack(fill="x", padx=P(14))
+        txt = tk.Text(win, bg=CARD, fg=FG, font=(self.font, 9), relief="flat", wrap="word",
+                      height=10, padx=P(8), pady=P(6))
+        txt.pack(fill="both", expand=True, padx=P(14), pady=P(8))
+        txt.insert("1.0", rel["notes"] or "（沒有更新說明）")
+        txt.config(state="disabled")
+        if IS_LINUX:
+            asset = "FanControl-Linux.tar.gz"
+            hint = "Linux：下載後解壓縮，在資料夾中執行 sudo ./install.sh 即可更新（設定會保留）。"
+        else:
+            asset = "FanControl.exe"
+            hint = "Windows：下載新的 FanControl.exe，關閉本程式後取代舊檔即可（設定會保留）。"
+        tk.Label(win, text=hint, bg=BG, fg=MUTED, font=(self.font, 8), anchor="w", justify="left",
+                 wraplength=P(530)).pack(fill="x", padx=P(14))
+        auto = tk.BooleanVar(value=self.cfg["check_updates"])
+        tk.Checkbutton(win, text="啟動時自動檢查更新", variable=auto,
+                       command=lambda: (self.cfg.__setitem__("check_updates", bool(auto.get())),
+                                        save_config(self.cfg)),
+                       bg=BG, fg=FG, selectcolor=CARD2, activebackground=BG, activeforeground=FG,
+                       font=(self.font, 9), anchor="w", highlightthickness=0).pack(
+            fill="x", padx=P(10), pady=(P(4), 0))
+        bar = tk.Frame(win, bg=BG)
+        bar.pack(fill="x", padx=P(14), pady=P(10))
+        url = rel["assets"].get(asset) or rel["url"]
+
+        def skip():
+            self.cfg["skip_version"] = rel["tag"]
+            save_config(self.cfg)
+            win.destroy()
+        self._button(bar, "下載新版", lambda: (webbrowser.open(url), win.destroy()),
+                     accent=True).pack(side="left")
+        self._button(bar, "查看發佈頁", lambda: webbrowser.open(rel["url"])).pack(
+            side="left", padx=(P(6), 0))
+        self._button(bar, "稍後提醒", win.destroy).pack(side="right")
+        self._button(bar, "略過這個版本", skip).pack(side="right", padx=(0, P(6)))
 
     # ---------------- 電池溫度診斷 ----------------
     def open_battery_diag(self):
