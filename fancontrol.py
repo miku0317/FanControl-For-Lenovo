@@ -43,7 +43,7 @@ from tkinter import font as tkfont
 from tkinter import messagebox
 
 APP_NAME = "FanControl"
-VERSION = "1.13.1"   # 發佈新版請用 release.py 更新
+VERSION = "1.14.0"   # 發佈新版請用 release.py 更新
 IS_WIN = sys.platform == "win32"
 IS_LINUX = sys.platform.startswith("linux")
 SYSROOT = os.environ.get("FANCONTROL_SYSROOT", "")   # 測試用：模擬的 /proc、/sys 所在目錄
@@ -155,6 +155,7 @@ DEFAULT_CONFIG = {
     "check_updates": True,       # 啟動時自動檢查更新（每天最多一次）
     "last_update_check": 0,
     "skip_version": None,        # 使用者選擇略過的版本（例如 "v1.13.0"）
+    "auto_install_updates": False,  # 自動檢查到新版時，直接下載安裝並重新啟動
     "fan_fault_check": True,     # 指定等級 ≥1 但轉速持續為 0 時，判定風扇可能故障
     "fan_fault_seconds": 15,
     "turbo_link_presets": False, # 切換安靜／平衡／效能時同時調整 Turbo（安靜 = 關閉）
@@ -223,7 +224,7 @@ def load_config():
     if not (isinstance(f, list) and len(f) == 2 and all(isinstance(x, (int, float)) for x in f)):
         cfg["pl_factory"] = None
     cfg["battery_temp_ec_reg"] = int(cfg["battery_temp_ec_reg"]) & 0xFF
-    for k in ("minimize_to_tray", "close_to_tray", "start_minimized", "force_ec",
+    for k in ("minimize_to_tray", "close_to_tray", "start_minimized", "force_ec", "auto_install_updates",
               "battery_ec_page", "fan_fault_check", "turbo_link_presets",
               "pl_apply_on_start", "turbo_apply_on_start", "turbo_apply_pending"):
         cfg[k] = bool(cfg[k])
@@ -243,6 +244,8 @@ def save_config(cfg):
 GITHUB_REPO = "miku0317/FanControl-For-Lenovo"
 UPDATE_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 RELEASES_URL = f"https://github.com/{GITHUB_REPO}/releases/latest"
+UPDATE_URL_PREFIX = f"https://github.com/{GITHUB_REPO}/releases/download/"   # 只接受官方發佈檔
+LINUX_INSTALL_PATH = "/opt/fancontrol/fancontrol.py"
 
 
 def parse_version(text):
@@ -262,11 +265,153 @@ def fetch_latest_release(timeout=10):
     return {"tag": data.get("tag_name", ""), "version": parse_version(data.get("tag_name")),
             "url": data.get("html_url") or RELEASES_URL,
             "notes": body.split("## 下載與安裝")[0].replace("## 更新內容", "").strip(),
-            "assets": {a["name"]: a["browser_download_url"] for a in data.get("assets", [])}}
+            "assets": {a["name"]: a["browser_download_url"] for a in data.get("assets", [])
+                       if a.get("browser_download_url", "").startswith(UPDATE_URL_PREFIX)},
+            "digests": {a["name"]: (a.get("digest") or "").split("sha256:")[-1].lower() or None
+                        for a in data.get("assets", [])}}
 
 
 def is_newer(release):
     return release["version"] > parse_version(VERSION)
+
+
+def download_verified(url, sha256hex, progress=None):
+    """從官方 GitHub 發佈網址下載，並比對 GitHub 提供的 SHA-256；不一致就丟出錯誤。"""
+    import hashlib
+    import urllib.request
+    if not url or not url.startswith(UPDATE_URL_PREFIX):
+        raise OSError("下載網址不是官方發佈檔")
+    if not sha256hex:
+        raise OSError("GitHub 沒有提供這個檔案的檢查碼，請手動更新")
+    req = urllib.request.Request(url, headers={"User-Agent": f"FanControl/{VERSION}"})
+    chunks, done = [], 0
+    with urllib.request.urlopen(req, timeout=60) as r:
+        total = int(r.headers.get("Content-Length") or 0)
+        while True:
+            b = r.read(65536)
+            if not b:
+                break
+            chunks.append(b)
+            done += len(b)
+            if progress:
+                progress(done, total)
+    data = b"".join(chunks)
+    if hashlib.sha256(data).hexdigest() != sha256hex:
+        raise OSError("下載的檔案檢查碼不符，已取消更新")
+    return data
+
+
+def install_py_update(target, rel, progress=None):
+    """從 Linux 發佈檔（tar.gz）取出新的 fancontrol.py，安全地取代 target（先寫暫存檔再改名）。"""
+    import io
+    import tarfile
+    name = "FanControl-Linux.tar.gz"
+    data = download_verified(rel["assets"].get(name), rel["digests"].get(name), progress)
+    with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tar:
+        member = tar.getmember("FanControl-Linux/fancontrol.py")
+        new = tar.extractfile(member).read()
+    want = ".".join(map(str, rel["version"]))
+    if f'VERSION = "{want}"'.encode() not in new:
+        raise OSError("下載的程式版本與發佈版本不符，已取消更新")
+    mode = os.stat(target).st_mode & 0o777
+    tmp = target + ".new"
+    with open(tmp, "wb") as f:
+        f.write(new)
+    os.chmod(tmp, mode)
+    os.replace(tmp, target)
+    return rel["tag"]
+
+
+def install_exe_update(rel, progress=None):
+    """Windows：下載新的 FanControl.exe。執行中的 exe 不能覆寫但可以改名，
+    所以把舊檔改名為 .old、新檔放回原位（檔名不變，排程工作仍有效），.old 下次啟動時刪除。"""
+    exe = sys.executable
+    data = download_verified(rel["assets"].get("FanControl.exe"),
+                             rel["digests"].get("FanControl.exe"), progress)
+    new, old = exe + ".new", exe + ".old"
+    with open(new, "wb") as f:
+        f.write(data)
+    try:
+        if os.path.exists(old):
+            os.remove(old)
+    except OSError:
+        old = exe + f".{int(time.time())}.old"
+    os.replace(exe, old)
+    try:
+        os.replace(new, exe)
+    except OSError:
+        os.replace(old, exe)             # 放不回去就還原舊檔
+        raise
+    return rel["tag"]
+
+
+class LinuxUpdater:
+    """root 小幫手中的更新功能：只會從官方 GitHub 下載「比自己新」的版本，並驗證檢查碼後
+    更新 /opt/fancontrol/fancontrol.py。不接受任何外部參數，避免被其他程式利用來安裝任意程式碼。"""
+
+    def install_update(self):
+        if not os.path.isfile(LINUX_INSTALL_PATH):
+            raise OSError(f"找不到 {LINUX_INSTALL_PATH}")
+        rel = fetch_latest_release()
+        if not is_newer(rel):
+            raise ValueError("已是最新版本")
+        return install_py_update(LINUX_INSTALL_PATH, rel)
+
+
+_remote_updater = None    # Linux：root 小幫手的更新物件（由 setup_linux 設定）
+
+
+def update_method():
+    """這次執行能用哪種方式自動更新："exe"、"py"、"helper"，或 None（只能手動）。"""
+    if IS_WIN and getattr(sys, "frozen", False):
+        return "exe"
+    if getattr(sys, "frozen", False):
+        return None
+    target = os.path.abspath(__file__)
+    if os.access(target, os.W_OK) and not target.startswith("/opt/"):
+        return "py"
+    if IS_LINUX and _remote_updater is not None and target == LINUX_INSTALL_PATH:
+        return "helper"
+    return None
+
+
+def perform_update(rel, progress=None):
+    m = update_method()
+    if m == "exe":
+        return install_exe_update(rel, progress)
+    if m == "py":
+        return install_py_update(os.path.abspath(__file__), rel, progress)
+    if m == "helper":
+        return _remote_updater.install_update()
+    raise OSError("這個安裝方式無法自動更新，請手動下載")
+
+
+def restart_self(minimized=False):
+    """啟動新版，新版會先等這個程序結束（--wait-pid）再開始運作。"""
+    args = ["--wait-pid", str(os.getpid())] + (["--minimized"] if minimized else [])
+    cmd = [sys.executable] + ([] if getattr(sys, "frozen", False) else [os.path.abspath(__file__)])
+    flags = 0x00000008 | 0x00000200 if IS_WIN else 0     # DETACHED_PROCESS | NEW_PROCESS_GROUP
+    subprocess.Popen(cmd + args, close_fds=True, creationflags=flags, start_new_session=not IS_WIN,
+                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def wait_for_pid(pid, timeout=30):
+    end = time.time() + timeout
+    if IS_WIN:
+        k = ctypes.WinDLL("kernel32")
+        k.OpenProcess.restype = c_void_p
+        k.OpenProcess.argtypes = [u32, ctypes.c_int, u32]
+        k.WaitForSingleObject.argtypes = [c_void_p, u32]
+        h = k.OpenProcess(0x00100000, 0, pid)            # SYNCHRONIZE
+        if h:
+            k.WaitForSingleObject(h, int(timeout * 1000))
+        return
+    while time.time() < end:
+        try:
+            os.kill(pid, 0)
+        except OSError:
+            return
+        time.sleep(0.2)
 
 
 def validate_curve(points):
@@ -1956,6 +2101,7 @@ RPC_METHODS = {
     "psettings": {"boost_mode", "set_boost_mode", "max_state", "set_max_state"},
     "cpu_power": {"limits", "set_limits", "package_watts", "throttle_reasons", "platform_info",
                   "turbo_ratios", "set_turbo_ratios"},
+    "updater": {"install_update"},
 }
 RPC_ATTRS = ("name", "can_control", "battery_pages", "backend", "reason", "tdp", "pu", "ec_status")
 RPC_ERRORS = {"ECError": ECError, "PortIOError": PortIOError, "ValueError": ValueError,
@@ -1988,6 +2134,8 @@ def helper_main():
     info = detect_model()
     objs, err = build_linux_objects(is_thinkpad(info), "--force-ec" in sys.argv, model_name(info))
     objs = {k: v for k, v in objs.items() if v is not None}
+    if os.path.isfile(LINUX_INSTALL_PATH):
+        objs["updater"] = LinuxUpdater()
     hello = {}
     for name, o in objs.items():
         attrs = {a: getattr(o, a) for a in RPC_ATTRS
@@ -4104,6 +4252,9 @@ class App:
                 return
             if not manual and rel["tag"] == self.cfg["skip_version"]:
                 return
+            if not manual and self.cfg["auto_install_updates"] and update_method():
+                self.run_update(rel)              # 自動下載安裝並重新啟動
+                return
             self.flash(f"有新版本 {rel['tag']} 可以下載")
             if self._hidden and self.tray:          # 縮在系統匣：先跳通知，還原視窗時再顯示
                 self._pending_update = rel
@@ -4113,6 +4264,46 @@ class App:
 
         threading.Thread(target=worker, daemon=True).start()
         self.root.after(300, done)
+
+    def run_update(self, rel, status=None, on_fail=None):
+        """背景下載並安裝 rel，成功後重新啟動；status 是顯示進度的 Label（可省略）。"""
+        def say(text):
+            self.root.after(0, lambda: (status.config(text=text) if status and status.winfo_exists()
+                                        else self.flash(text)))
+
+        def progress(done, total):
+            say(f"下載中… {done * 100 // total}%" if total else f"下載中… {done // 1024} KB")
+        result = {}
+
+        def worker():
+            try:
+                result["tag"] = perform_update(rel, progress)
+            except Exception as e:  # noqa: BLE001
+                result["error"] = str(e)
+
+        def done():
+            if not result:
+                self.root.after(200, done)
+                return
+            if "error" in result:
+                say(f"更新失敗：{result['error']}")
+                if on_fail:
+                    on_fail(result["error"])
+                else:
+                    messagebox.showerror(APP_NAME, f"自動更新失敗：{result['error']}\n\n"
+                                                   f"可以到發佈頁手動下載：{rel['url']}")
+                return
+            say(f"已更新到 {result['tag']}，正在重新啟動…")
+            if self.tray and self._hidden:
+                self.tray.balloon(APP_NAME, f"已更新到 {result['tag']}，正在重新啟動。")
+            try:
+                restart_self(minimized=self._hidden)
+            except OSError as e:
+                messagebox.showinfo(APP_NAME, f"已更新到 {result['tag']}，請手動重新開啟 FanControl。（{e}）")
+            self.root.after(500, self.quit_app)
+        say("下載中…")
+        threading.Thread(target=worker, daemon=True).start()
+        self.root.after(200, done)
 
     def show_update_dialog(self, rel):
         import webbrowser
@@ -4130,12 +4321,15 @@ class App:
         txt.pack(fill="both", expand=True, padx=P(14), pady=P(8))
         txt.insert("1.0", rel["notes"] or "（沒有更新說明）")
         txt.config(state="disabled")
-        if IS_LINUX:
-            asset = "FanControl-Linux.tar.gz"
-            hint = "Linux：下載後解壓縮，在資料夾中執行 sudo ./install.sh 即可更新（設定會保留）。"
+        method = update_method()
+        asset = "FanControl-Linux.tar.gz" if IS_LINUX else "FanControl.exe"
+        if method:
+            hint = "按「立即更新」會自動下載、驗證檢查碼並安裝，完成後自動重新啟動（設定會保留）。"
+        elif IS_LINUX:
+            hint = ("這個安裝方式無法自動更新：請下載後解壓縮，在資料夾中執行 sudo ./install.sh"
+                    "（用 install.sh 安裝後，之後的版本就能自動更新）。")
         else:
-            asset = "FanControl.exe"
-            hint = "Windows：下載新的 FanControl.exe，關閉本程式後取代舊檔即可（設定會保留）。"
+            hint = "請下載新的 FanControl.exe，關閉本程式後取代舊檔（設定會保留）。"
         tk.Label(win, text=hint, bg=BG, fg=MUTED, font=(self.font, 8), anchor="w", justify="left",
                  wraplength=P(530)).pack(fill="x", padx=P(14))
         auto = tk.BooleanVar(value=self.cfg["check_updates"])
@@ -4145,6 +4339,16 @@ class App:
                        bg=BG, fg=FG, selectcolor=CARD2, activebackground=BG, activeforeground=FG,
                        font=(self.font, 9), anchor="w", highlightthickness=0).pack(
             fill="x", padx=P(10), pady=(P(4), 0))
+        if method:
+            ai = tk.BooleanVar(value=self.cfg["auto_install_updates"])
+            tk.Checkbutton(win, text="有新版時自動下載並安裝（完成後自動重新啟動）", variable=ai,
+                           command=lambda: (self.cfg.__setitem__("auto_install_updates", bool(ai.get())),
+                                            save_config(self.cfg)),
+                           bg=BG, fg=FG, selectcolor=CARD2, activebackground=BG, activeforeground=FG,
+                           font=(self.font, 9), anchor="w", highlightthickness=0).pack(
+                fill="x", padx=P(10))
+        status = tk.Label(win, text="", bg=BG, fg=YELLOW, font=(self.font, 9), anchor="w")
+        status.pack(fill="x", padx=P(14))
         bar = tk.Frame(win, bg=BG)
         bar.pack(fill="x", padx=P(14), pady=P(10))
         url = rel["assets"].get(asset) or rel["url"]
@@ -4153,8 +4357,17 @@ class App:
             self.cfg["skip_version"] = rel["tag"]
             save_config(self.cfg)
             win.destroy()
-        self._button(bar, "下載新版", lambda: (webbrowser.open(url), win.destroy()),
-                     accent=True).pack(side="left")
+        btns = []
+        if method:
+            def update_now():
+                for b in btns:
+                    b.config(state="disabled")
+                self.run_update(rel, status, on_fail=lambda e: [b.config(state="normal") for b in btns])
+            btns.append(self._button(bar, "立即更新", update_now, accent=True))
+            btns[-1].pack(side="left")
+        btns.append(self._button(bar, "下載新版" if not method else "手動下載",
+                                 lambda: (webbrowser.open(url), win.destroy()), accent=not method))
+        btns[-1].pack(side="left", padx=(P(6) if method else 0, 0))
         self._button(bar, "查看發佈頁", lambda: webbrowser.open(rel["url"])).pack(
             side="left", padx=(P(6), 0))
         self._button(bar, "稍後提醒", win.destroy).pack(side="right")
@@ -4544,6 +4757,8 @@ def setup_linux(thinkpad, force_ec, model):
             err = helper.hello.get("cpu_power_err")
             if "hw" not in objs:
                 raise OSError("小幫手沒有建立硬體物件")
+            global _remote_updater
+            _remote_updater = objs.get("updater")
             hv = helper.hello.get("version")
             if hv != VERSION:      # 例如只更新了圖形介面、沒重新執行 install.sh
                 warn = (f"root 小幫手的版本（{('v' + hv) if hv else 'v1.13.0 以前'}）"
@@ -4592,6 +4807,19 @@ def main():
         except (IndexError, ValueError):
             pass
         return
+
+    if "--wait-pid" in sys.argv:          # 自動更新後重新啟動：等舊版完全結束
+        try:
+            wait_for_pid(int(sys.argv[sys.argv.index("--wait-pid") + 1]))
+        except (IndexError, ValueError):
+            pass
+    if getattr(sys, "frozen", False):     # 清除上次自動更新留下的舊 exe
+        import glob
+        for old in glob.glob(sys.executable + "*.old"):
+            try:
+                os.remove(old)
+            except OSError:
+                pass
 
     demo = "--demo" in sys.argv or not (IS_WIN or IS_LINUX)
     warn = None
