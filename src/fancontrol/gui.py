@@ -20,7 +20,8 @@ from .winsys import BATTERY_CHARGING, BATTERY_DISCHARGING, BATTERY_POWER_ON_LINE
 
 class App(CpuWindowMixin, BatteryDiagMixin, UpdateMixin):
     def __init__(self, root, hw, monitor, controller, cfg, warn=None,
-                 tray=None, tray_events=None, start_minimized=False, model="ThinkPad"):
+                 tray=None, tray_events=None, start_minimized=False, model="ThinkPad",
+                 tray_hint=None):
         self.root, self.hw, self.monitor = root, hw, monitor
         self.model = model
         self.controller, self.cfg = controller, cfg
@@ -52,6 +53,8 @@ class App(CpuWindowMixin, BatteryDiagMixin, UpdateMixin):
             self.root.after(8000, lambda: self.check_updates(manual=False))
         if warn:
             self.root.after(500, lambda: messagebox.showwarning(APP_NAME, warn))
+        elif tray_hint and not self.cfg["linux_tray_hint_shown"]:
+            self.root.after(1500, lambda: self.show_linux_tray_hint(tray_hint))
 
     def px(self, v):
         return int(round(v * getattr(self, "scale", 1.0)))
@@ -371,6 +374,21 @@ class App(CpuWindowMixin, BatteryDiagMixin, UpdateMixin):
         self._flash = (text, time.monotonic() + 3)
 
     # ---------------- 最小化 / 系統匣 ----------------
+    def show_linux_tray_hint(self, reason):
+        """Linux 第一次無法顯示通知列圖示時，說明原因與安裝方式（只顯示一次）。"""
+        self.cfg["linux_tray_hint_shown"] = True
+        save_config(self.cfg)
+        messagebox.showinfo(
+            APP_NAME,
+            "無法在通知列顯示 FanControl 的圖示，最小化時會縮到工作列。\n\n"
+            f"原因：{reason}\n\n"
+            "安裝通知列需要的套件後重新開啟即可：\n"
+            "  Ubuntu／Debian／Mint：sudo apt install python3-gi gir1.2-ayatanaappindicator3-0.1\n"
+            "  Fedora：sudo dnf install python3-gobject libayatana-appindicator-gtk3\n"
+            "  Arch：sudo pacman -S python-gobject libayatana-appindicator\n"
+            "GNOME（非 Ubuntu）另外需要「AppIndicator and KStatusNotifierItem Support」擴充套件。\n\n"
+            "（重新執行新版的 sudo ./install.sh 也會自動安裝這些套件。）")
+
     def minimize(self, quiet=False):
         if self.tray:
             self.hide_to_tray(quiet)

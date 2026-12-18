@@ -22,6 +22,7 @@ from .platform import IS_LINUX, IS_WIN, is_admin, relaunch_as_admin
 from .rpc import RootHelper, helper_main
 from .system import acquire_single_instance, autostart_enabled, heartbeat_path, listen_show_requests, set_autostart, start_watchdog, watchdog_main
 from .tray import TrayIcon
+from .tray_linux import LinuxTray
 from .update import set_remote_updater, wait_for_pid
 from .version import APP_NAME, VERSION
 from .winsys import CpuFreq, CpuUsage, DemoBattery, PowerSettings, WinBatteryReader
@@ -264,6 +265,14 @@ def main():
             atexit.register(t.stop)
         if not demo:
             listen_show_requests(tray_events)
+    tray_hint = None
+    if IS_LINUX:
+        t = LinuxTray(tray_events)
+        if t.start_and_wait():
+            tray = t
+            atexit.register(t.stop)
+        else:
+            tray_hint = t.reason
     if IS_LINUX and not demo and autostart_enabled():
         set_autostart(True)              # 程式搬移位置後，更新自動啟動的路徑
 
@@ -275,7 +284,8 @@ def main():
 
     root = tk.Tk()
     start_min = cfg["start_minimized"] or "--minimized" in sys.argv
-    App(root, hw, monitor, controller, cfg, warn, tray, tray_events, start_min, model)
+    App(root, hw, monitor, controller, cfg, warn, tray, tray_events, start_min, model,
+        tray_hint=tray_hint)
     monitor.start()
     try:
         root.mainloop()

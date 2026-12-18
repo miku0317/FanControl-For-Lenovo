@@ -41,6 +41,27 @@ if ! "$PY" -c "import tkinter" 2>/dev/null; then
     exit 1
 fi
 
+echo "▶ 安裝通知列圖示需要的套件（AppIndicator，可選）"
+if command -v apt-get >/dev/null 2>&1; then
+    TRAY_PKGS="python3-gi gir1.2-ayatanaappindicator3-0.1 libnotify-bin"
+    apt-get install -y $TRAY_PKGS >/dev/null 2>&1 || TRAY_FAIL=1
+elif command -v dnf >/dev/null 2>&1; then
+    TRAY_PKGS="python3-gobject libayatana-appindicator-gtk3 libnotify"
+    dnf install -y $TRAY_PKGS >/dev/null 2>&1 || TRAY_FAIL=1
+elif command -v pacman >/dev/null 2>&1; then
+    TRAY_PKGS="python-gobject libayatana-appindicator libnotify"
+    pacman -S --needed --noconfirm $TRAY_PKGS >/dev/null 2>&1 || TRAY_FAIL=1
+elif command -v zypper >/dev/null 2>&1; then
+    TRAY_PKGS="python3-gobject typelib-1_0-AyatanaAppIndicator3-0_1 libnotify-tools"
+    zypper --non-interactive install $TRAY_PKGS >/dev/null 2>&1 || TRAY_FAIL=1
+else
+    TRAY_PKGS=""
+    TRAY_FAIL=1
+fi
+if [ "${TRAY_FAIL:-0}" = 1 ]; then
+    echo "  ⚠ 無法自動安裝（${TRAY_PKGS:-未知的套件管理工具}）。不影響其他功能，只是不會顯示通知列圖示。"
+fi
+
 echo "▶ 安裝程式到 /opt/fancontrol"
 install -d -m 755 /opt/fancontrol
 install -m 644 "$SRC" /opt/fancontrol/fancontrol.py

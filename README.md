@@ -142,7 +142,8 @@ Linux 版和 Windows 版是同一支程式、同樣的介面與功能，但改�
 
 - **電池溫度讀不到**：點「電池溫度」卡片看診斷報告的「ec_sys 狀態」。若 `ec_sys` 已載入但沒開寫入（例如安裝前就已載入），FanControl 會自動以寫入模式重新載入；也可以手動執行 `sudo modprobe -r ec_sys && sudo modprobe ec_sys write_support=1`。
 - 啟用 Secure Boot 時，核心 lockdown 會禁止存取 MSR 與 `ec_sys` 寫入：功率上限、Turbo 倍頻、電池溫度無法使用，風扇控制不受影響。
-- Linux 版沒有系統匣圖示；「最小化」會縮到工作列。登入時自動啟動使用 `~/.config/autostart`。
+- **通知列圖示**：和 Windows 版的系統匣相同，顯示彩色的溫度數字，右鍵選單可顯示主視窗、切換風扇模式（BIOS／安靜／平衡／效能／手動）、檢查更新或結束；最小化與按 X 也可以縮到通知列。使用 AppIndicator（StatusNotifierItem），支援 KDE、Ubuntu、XFCE、Cinnamon 等桌面；需要 `python3-gi` 與 AyatanaAppIndicator3（`install.sh` 會自動安裝）。其他 GNOME 發行版（例如 Fedora）需要另外安裝「AppIndicator and KStatusNotifierItem Support」擴充套件。沒有通知列時，最小化會縮到工作列。
+- 登入時自動啟動使用 `~/.config/autostart`。
 - 設定檔存在 `~/.config/fancontrol/fancontrol_config.json`。
 - 解除安裝：`sudo ./uninstall.sh`。
 

@@ -48,6 +48,7 @@ DEFAULT_CONFIG = {
     "last_update_check": 0,
     "skip_version": None,        # 使用者選擇略過的版本（例如 "v1.13.0"）
     "auto_install_updates": False,  # 自動檢查到新版時，直接下載安裝並重新啟動
+    "linux_tray_hint_shown": False,  # Linux：已提示過如何啟用通知列圖示
     "fan_fault_check": True,     # 指定等級 ≥1 但轉速持續為 0 時，判定風扇可能故障
     "fan_fault_seconds": 15,
     "turbo_link_presets": False, # 切換安靜／平衡／效能時同時調整 Turbo（安靜 = 關閉）
@@ -117,6 +118,7 @@ def load_config():
         cfg["pl_factory"] = None
     cfg["battery_temp_ec_reg"] = int(cfg["battery_temp_ec_reg"]) & 0xFF
     for k in ("minimize_to_tray", "close_to_tray", "start_minimized", "force_ec", "auto_install_updates",
+              "linux_tray_hint_shown",
               "battery_ec_page", "fan_fault_check", "turbo_link_presets",
               "pl_apply_on_start", "turbo_apply_on_start", "turbo_apply_pending"):
         cfg[k] = bool(cfg[k])

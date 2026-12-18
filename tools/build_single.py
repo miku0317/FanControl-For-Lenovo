@@ -117,7 +117,8 @@ def build(out_path):
     for m in seq:
         doc, _, _, body = parts[m]
         bar = "# " + "═" * 70
-        out += ["", "", bar, f"#  模組 {m}：{doc}", bar, body]
+        summary = doc.strip().splitlines()[0] if doc.strip() else ""   # 多行說明只取第一行（註解必須單行）
+        out += ["", "", bar, f"#  模組 {m}：{summary}", bar, body]
     out += ["", "", 'if __name__ == "__main__":', "    main()", ""]
     text = "\n".join(out)
     text, n = re.subn(r"^IS_SINGLE_FILE = False", "IS_SINGLE_FILE = True", text, flags=re.M)
